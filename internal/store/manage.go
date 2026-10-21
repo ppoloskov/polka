@@ -187,6 +187,67 @@ func (s *Store) Clear(ctx context.Context) error {
 	return nil
 }
 
+// StableBookIDs returns old catalog IDs for author/title pairs that identify
+// exactly one book. The mapping is used during catalog replacement so user
+// data stored by numeric book ID remains attached to the same work.
+func (s *Store) StableBookIDs(ctx context.Context) (map[string]int64, int64, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT b.id, b.title, a.last_name, a.first_name, a.middle_name
+		FROM books b LEFT JOIN book_authors ba ON ba.book_id = b.id
+		LEFT JOIN authors a ON a.id = ba.author_id
+		ORDER BY b.id, a.last_name, a.first_name, a.middle_name`)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	ids, duplicates := make(map[string]int64), make(map[string]bool)
+	var currentID int64
+	var currentTitle string
+	var authors []AuthorName
+	var maxID int64
+	flush := func() {
+		if currentID == 0 {
+			return
+		}
+		key := BookIdentity(currentTitle, authors)
+		if key == "" || duplicates[key] {
+			return
+		}
+		if _, ok := ids[key]; ok {
+			delete(ids, key)
+			duplicates[key] = true
+			return
+		}
+		ids[key] = currentID
+	}
+	for rows.Next() {
+		var id int64
+		var title string
+		var a AuthorName
+		var last, first, middle sql.NullString
+		if err := rows.Scan(&id, &title, &last, &first, &middle); err != nil {
+			return nil, 0, err
+		}
+		if currentID != id {
+			flush()
+			currentID, currentTitle = id, title
+			authors = authors[:0]
+		}
+		if last.Valid {
+			a.Last, a.First, a.Middle = last.String, first.String, middle.String
+			authors = append(authors, a)
+		}
+		if id > maxID {
+			maxID = id
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	flush()
+	return ids, maxID, nil
+}
+
 // FindByHash looks up a live book by an exact match of the file hash or
 // the normalized-text hash.
 func (s *Store) FindByHash(ctx context.Context, column, hash string) (*Book, error) {

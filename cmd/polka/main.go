@@ -213,19 +213,34 @@ func runImport(log *slog.Logger, args []string) error {
 		return errors.New("укажите inpx-файл: polka import --inpx <файл.inpx>")
 	}
 
-	if replace {
-		for _, suffix := range []string{"", "-wal", "-shm"} {
-			os.Remove(cfg.DBPath() + suffix)
-		}
-	}
-
 	st, err := store.Open(cfg.DBPath())
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer st.Close()
 
-	stats, err := importer.ImportInpx(context.Background(), log, st, inpxPath, nil)
+	ctx := context.Background()
+	var stats store.ImportStats
+	if replace {
+		ids, maxID, err := st.StableBookIDs(ctx)
+		if err != nil {
+			return fmt.Errorf("snapshot catalog identities: %w", err)
+		}
+		filename := filepath.Base(inpxPath)
+		oldFilename := st.GetMeta(ctx, "inpx_filename", "")
+		if oldFilename != "" && oldFilename != filename {
+			ids = map[string]int64{}
+		}
+		if err := st.Clear(ctx); err != nil {
+			return err
+		}
+		if err := st.ClearCatalogSource(ctx); err != nil {
+			return err
+		}
+		stats, err = importer.ImportInpxPreservingIDsFrom(ctx, log, st, inpxPath, filename, nil, ids, maxID)
+	} else {
+		stats, err = importer.ImportInpx(ctx, log, st, inpxPath, nil)
+	}
 	if err != nil {
 		return err
 	}

@@ -28,6 +28,9 @@ mobile reading app.
 - **Search everything.** Titles, authors, series, genres — and ISBN: paste an
   ISBN in any format and Polka finds the book locally or resolves it via
   Open Library / Google Books.
+- **Browse books your way.** Book lists can switch between cover grids and
+  compact lists. Author pages link from book cards and can group by series,
+  filter by language, and download the filtered books as one ZIP.
 - **Reading lists & ratings.** Build custom lists, mark books you want to read,
   rate books 1–5 — average ratings are visible to everyone on your server.
   External ratings (LiveLib, Google Books, Open Library) can be enabled per
@@ -142,6 +145,16 @@ unpacking needed.
 Hundreds of thousands of records import in about a minute. Re-importing
 replaces the catalog but **never touches user data** — accounts, progress,
 ratings and lists live in a separate database and survive re-imports.
+
+During replacement, Polka keeps book IDs for author/title matches that are
+unique in both catalogs. This preserves user-data references even when INPX
+IDs change. Books without a unique match receive IDs above the old
+catalog range, so stale list entries cannot silently point at an unrelated
+book. Polka records the imported INPX basename and SHA-256 fingerprint. A
+replacement with a different known basename starts a separate ID range;
+cross-catalog list and progress matching is a separate operation. Existing
+installations without a recorded basename keep the current best-effort ID
+matching for their first replacement. Covers are reloaded after replacement.
 
 ## The desktop apps
 

@@ -393,6 +393,13 @@ func (l *Library) Cover(bookID int64, folder, file, ext string) ([]byte, string,
 	return data, mime, nil
 }
 
+// ResetCovers drops cached covers after a catalog replacement reuses book IDs.
+func (l *Library) ResetCovers() {
+	l.mu.Lock()
+	l.covers = make(map[int64]coverEntry, coverCacheSize)
+	l.mu.Unlock()
+}
+
 // sidecarCover looks for a cover in covers/<archive>.zip|7z (Flibusta layout).
 func (l *Library) sidecarCover(folder, file string) ([]byte, string, bool) {
 	base := strings.TrimSuffix(filepath.Base(folder), filepath.Ext(folder))

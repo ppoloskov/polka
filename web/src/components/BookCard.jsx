@@ -28,7 +28,7 @@ const BookCard = ({ book, size = "md" }) => {
             </div>
           ) : (
             <img
-              src={api.coverUrl(BookID)}
+              src={api.coverUrl(BookID, `${Title}:${AuthorsNames}`)}
               alt=""
               loading="lazy"
               onError={() => setCoverFailed(true)}

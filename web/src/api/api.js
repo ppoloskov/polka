@@ -17,6 +17,12 @@ const buildUrl = (path) => {
   return baseUrl + path;
 };
 
+const coverVersion = (value) => {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+  return (hash >>> 0).toString(36);
+};
+
 import { getLang } from "../i18n";
 
 const request = async (path, init = {}) => {
@@ -52,8 +58,9 @@ export const api = {
     return res.text();
   },
 
-  coverUrl(bookId) {
-    return buildUrl(`Images/covers/${bookId}`);
+  coverUrl(bookId, version = "") {
+    const suffix = version ? `?v=${coverVersion(version)}` : "";
+    return buildUrl(`Images/covers/${bookId}${suffix}`);
   },
 
   fb2Url(bookId) {

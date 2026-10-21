@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -62,7 +63,41 @@ type ImportSession struct {
 	genres   map[string]int64
 	keywords map[string]int64
 
-	stats ImportStats
+	stats       ImportStats
+	stableIDs   map[string]int64
+	nextBookID  int64
+	preserveIDs bool
+}
+
+// BookIdentity provides a conservative cross-catalog identity for a work.
+// Callers only reuse IDs when this key is unique in both catalogs.
+func BookIdentity(title string, authors []AuthorName) string {
+	title = identityPart(title)
+	if title == "" || len(authors) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(authors))
+	for _, a := range authors {
+		p := identityPart(strings.TrimSpace(a.Last + " " + a.First + " " + a.Middle))
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	sort.Strings(parts)
+	return title + "\x00" + strings.Join(parts, "\x00")
+}
+
+func identityPart(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r >= 'а' && r <= 'я' || r == 'ё' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 type importStmts struct {
@@ -74,6 +109,16 @@ const importBatchSize = 25_000
 // NewImport starts an import session. The database must be empty —
 // incremental collection updates will come as a separate operation.
 func (s *Store) NewImport(ctx context.Context) (*ImportSession, error) {
+	return s.newImport(ctx, nil, 0, false)
+}
+
+// NewImportPreservingIDs creates an import that reuses prior IDs for uniquely
+// matching author/title pairs and allocates all other IDs above the old range.
+func (s *Store) NewImportPreservingIDs(ctx context.Context, ids map[string]int64, maxID int64) (*ImportSession, error) {
+	return s.newImport(ctx, ids, maxID, true)
+}
+
+func (s *Store) newImport(ctx context.Context, ids map[string]int64, maxID int64, preserve bool) (*ImportSession, error) {
 	n, err := s.BookCount(ctx)
 	if err != nil {
 		return nil, err
@@ -91,14 +136,15 @@ func (s *Store) NewImport(ctx context.Context) (*ImportSession, error) {
 	}
 
 	im := &ImportSession{
-		s:        s,
-		ctx:      ctx,
-		start:    time.Now(),
-		folders:  make(map[string]int64, 1024),
-		series:   make(map[string]int64, 1<<16),
-		authors:  make(map[AuthorName]int64, 1<<17),
-		genres:   make(map[string]int64, 256),
-		keywords: make(map[string]int64, 1<<14),
+		s:         s,
+		ctx:       ctx,
+		start:     time.Now(),
+		folders:   make(map[string]int64, 1024),
+		series:    make(map[string]int64, 1<<16),
+		authors:   make(map[AuthorName]int64, 1<<17),
+		genres:    make(map[string]int64, 256),
+		keywords:  make(map[string]int64, 1<<14),
+		stableIDs: ids, nextBookID: maxID, preserveIDs: preserve,
 	}
 	if err := im.begin(); err != nil {
 		return nil, err
@@ -127,8 +173,8 @@ func (im *ImportSession) begin() error {
 		author:  prep(`INSERT INTO authors (last_name, first_name, middle_name) VALUES (?, ?, ?)`),
 		genre:   prep(`INSERT INTO genres (code) VALUES (?)`),
 		keyword: prep(`INSERT INTO keywords (name) VALUES (?)`),
-		book: prep(`INSERT INTO books (lib_id, title, series_id, series_num, folder_id, file, ext, size, lang, year, added, lib_rate, deleted)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		book: prep(`INSERT INTO books (id, lib_id, title, series_id, series_num, folder_id, file, ext, size, lang, year, added, lib_rate, deleted)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		bs: prep(`INSERT INTO book_series (book_id, series_id, series_num, position) VALUES (?, ?, ?, ?)`),
 		ba: prep(`INSERT OR IGNORE INTO book_authors (book_id, author_id) VALUES (?, ?)`),
 		bg: prep(`INSERT OR IGNORE INTO book_genres (book_id, genre_id) VALUES (?, ?)`),
@@ -189,8 +235,21 @@ func (im *ImportSession) Add(b *BookInput) error {
 		year = b.Year
 	}
 
-	res, err := im.stmts.book.Exec(b.LibID, b.Title, seriesID, seriesNum, folderID,
-		b.File, b.Ext, b.Size, b.Lang, year, b.Added, b.Rate, boolToInt(b.Deleted))
+	var res sql.Result
+	if im.preserveIDs {
+		id, ok := im.stableIDs[BookIdentity(b.Title, b.Authors)]
+		if ok {
+			delete(im.stableIDs, BookIdentity(b.Title, b.Authors))
+		} else {
+			im.nextBookID++
+			id = im.nextBookID
+		}
+		res, err = im.stmts.book.Exec(id, b.LibID, b.Title, seriesID, seriesNum, folderID,
+			b.File, b.Ext, b.Size, b.Lang, year, b.Added, b.Rate, boolToInt(b.Deleted))
+	} else {
+		res, err = im.stmts.book.Exec(nil, b.LibID, b.Title, seriesID, seriesNum, folderID,
+			b.File, b.Ext, b.Size, b.Lang, year, b.Added, b.Rate, boolToInt(b.Deleted))
+	}
 	if err != nil {
 		return fmt.Errorf("book %q: %w", b.Title, err)
 	}

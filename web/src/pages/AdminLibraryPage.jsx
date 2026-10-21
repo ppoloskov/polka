@@ -14,6 +14,7 @@ const ENRICH_SOURCES = () => [
 const PHASE_LABELS = () => ({
   starting: t("admin.import.starting"),
   clearing: t("admin.import.clearing"),
+  matching: t("admin.import.matching"),
   loading: t("admin.import.loading"),
   indexing: t("admin.import.indexing"),
 });

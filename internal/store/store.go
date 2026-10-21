@@ -108,3 +108,45 @@ func (s *Store) SetMeta(ctx context.Context, key, value string) error {
 		`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, key, value)
 	return err
 }
+
+// SetCatalogSource records the imported INPX basename and content fingerprint.
+func (s *Store) SetCatalogSource(ctx context.Context, filename, fingerprint, collectionName string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	set := func(key, value string) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO meta (key, value) VALUES (?, ?)
+			ON CONFLICT (key) DO UPDATE SET value = excluded.value`, key, value)
+		return err
+	}
+	if err := set("inpx_filename", filename); err != nil {
+		return err
+	}
+	if err := set("inpx_sha256", fingerprint); err != nil {
+		return err
+	}
+	if collectionName != "" {
+		if err := set("collection_name", collectionName); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ClearCatalogSource marks source identity unknown during a replacement so a
+// failed import cannot leave the prior catalog's filename attached to partial data.
+func (s *Store) ClearCatalogSource(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, key := range []string{"inpx_filename", "inpx_sha256"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, key); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

@@ -263,7 +263,7 @@ const BookPage = ({ user, sync }) => {
   }
 
   const { bookForm, annotation, publisher, city, year, isbn } = data;
-  const { BookID, Title, LibRate, BookSize, Genres, Ext, FileName } = bookForm;
+  const { BookID, Title, AuthorsNames, LibRate, BookSize, Genres, Ext, FileName } = bookForm;
 
   const initials = (Title || "").trim().slice(0, 2).toUpperCase();
 
@@ -298,7 +298,7 @@ const BookPage = ({ user, sync }) => {
             </div>
           ) : (
             <img
-              src={api.coverUrl(BookID)}
+              src={api.coverUrl(BookID, `${Title}:${AuthorsNames}`)}
               alt={Title}
               onError={() => setCoverFailed(true)}
             />

@@ -26,7 +26,7 @@ describe("BookCard", () => {
     expect(screen.getByText("Война и мир")).toHaveAttribute("href", "/book/42");
     expect(screen.getByText("Толстой Лев")).toBeInTheDocument();
     expect(screen.getByText("Классика · 1")).toBeInTheDocument();
-    expect(document.querySelector(".book-card__cover img")).toHaveAttribute("src", "/Images/covers/42");
+    expect(document.querySelector(".book-card__cover img").getAttribute("src")).toMatch(/^\/Images\/covers\/42\?v=/);
     expect(document.querySelector(".book-card__rating-badge")).not.toBeNull();
     expect(document.querySelector(".book-card__progress")).toBeNull();
   });

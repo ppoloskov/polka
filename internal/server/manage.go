@@ -425,13 +425,13 @@ func (s *Server) handleImportInpx(w http.ResponseWriter, r *http.Request) {
 			fail(http.StatusBadRequest, "inpx path not found on the server")
 			return
 		}
-		go s.runImport(serverPath, replace, false)
+		go s.runImport(serverPath, filepath.Base(serverPath), replace, false)
 		writeJSON(w, map[string]any{"started": true})
 		return
 	}
 
 	// Upload mode: the inpx is sent as a multipart file.
-	file, _, err := r.FormFile("file")
+	file, fileHeader, err := r.FormFile("file")
 	if err != nil {
 		fail(http.StatusBadRequest, "inpx file or server path is required")
 		return
@@ -451,13 +451,17 @@ func (s *Server) handleImportInpx(w http.ResponseWriter, r *http.Request) {
 	}
 	tmp.Close()
 
-	go s.runImport(tmp.Name(), replace, true)
+	sourceName := filepath.Base(strings.ReplaceAll(fileHeader.Filename, "\\", "/"))
+	go s.runImport(tmp.Name(), sourceName, replace, true)
 	writeJSON(w, map[string]any{"started": true})
 }
 
-func (s *Server) runImport(inpxPath string, replace bool, cleanup bool) {
+func (s *Server) runImport(inpxPath, sourceName string, replace bool, cleanup bool) {
 	if cleanup {
 		defer os.Remove(inpxPath) // remove the uploaded temp copy, not a server path
+	}
+	if sourceName == "" {
+		sourceName = filepath.Base(inpxPath)
 	}
 	ctx := context.Background()
 
@@ -485,15 +489,41 @@ func (s *Server) runImport(inpxPath string, replace bool, cleanup bool) {
 		s.log.Info("web import done", "books", stats.Books, "duration", stats.Duration)
 	}
 
+	var stableIDs map[string]int64
+	var maxBookID int64
 	if replace {
+		var err error
+		stableIDs, maxBookID, err = s.st.StableBookIDs(ctx)
+		if err != nil {
+			finish(store.ImportStats{}, fmt.Errorf("snapshot catalog identities: %w", err))
+			return
+		}
+		oldSourceName := s.st.GetMeta(ctx, "inpx_filename", "")
+		if oldSourceName != "" && oldSourceName != sourceName {
+			// A different catalog must not inherit numeric IDs. Matching user
+			// references across catalog identities is handled separately.
+			stableIDs = map[string]int64{}
+		}
 		setPhase("clearing", 0)
 		if err := s.st.Clear(ctx); err != nil {
 			finish(store.ImportStats{}, err)
 			return
 		}
+		if err := s.st.ClearCatalogSource(ctx); err != nil {
+			finish(store.ImportStats{}, err)
+			return
+		}
+		if s.lib != nil {
+			s.lib.ResetCovers()
+		}
 	}
-
-	stats, err := importer.ImportInpx(ctx, s.log, s.st, inpxPath, setPhase)
+	var stats store.ImportStats
+	var err error
+	if replace {
+		stats, err = importer.ImportInpxPreservingIDsFrom(ctx, s.log, s.st, inpxPath, sourceName, setPhase, stableIDs, maxBookID)
+	} else {
+		stats, err = importer.ImportInpxFrom(ctx, s.log, s.st, inpxPath, sourceName, setPhase)
+	}
 	finish(stats, err)
 	if err == nil {
 		s.warnIfArchivesMissing(ctx)
