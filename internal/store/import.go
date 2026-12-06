@@ -150,6 +150,13 @@ func (s *Store) newImport(ctx context.Context, ids map[string]int64, maxID int64
 		}
 	}
 
+	if preserve {
+		var hw int64
+		if err := s.db.QueryRowContext(ctx, `SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?`, bookIDHighWaterKey).Scan(&hw); err == nil && hw > maxID {
+			maxID = hw
+		}
+	}
+
 	im := &ImportSession{
 		s:         s,
 		ctx:       ctx,
@@ -256,27 +263,29 @@ func (im *ImportSession) Add(b *BookInput) error {
 		year = b.Year
 	}
 
-	var res sql.Result
+	var bookID int64
 	if im.preserveIDs {
 		id, ok := im.stableIDs[BookIdentity(b.Title, b.Authors)]
 		if ok {
 			delete(im.stableIDs, BookIdentity(b.Title, b.Authors))
+			bookID = id
 		} else {
 			im.nextBookID++
-			id = im.nextBookID
+			bookID = im.nextBookID
 		}
-		res, err = im.stmts.book.Exec(id, b.LibID, b.Title, seriesID, seriesNum, folderID,
-			b.File, b.Ext, b.Size, b.Lang, year, b.Added, b.Rate, boolToInt(b.Deleted))
+		if err := reserveBookIDsTx(im.ctx, im.tx, bookID); err != nil {
+			return fmt.Errorf("book %q ID: %w", b.Title, err)
+		}
 	} else {
-		res, err = im.stmts.book.Exec(nil, b.LibID, b.Title, seriesID, seriesNum, folderID,
-			b.File, b.Ext, b.Size, b.Lang, year, b.Added, b.Rate, boolToInt(b.Deleted))
+		bookID, err = allocateBookID(im.ctx, im.tx)
+		if err != nil {
+			return fmt.Errorf("book %q ID: %w", b.Title, err)
+		}
 	}
+	_, err = im.stmts.book.Exec(bookID, b.LibID, b.Title, seriesID, seriesNum, folderID,
+		b.File, b.Ext, b.Size, b.Lang, year, b.Added, b.Rate, boolToInt(b.Deleted))
 	if err != nil {
 		return fmt.Errorf("book %q: %w", b.Title, err)
-	}
-	bookID, err := res.LastInsertId()
-	if err != nil {
-		return err
 	}
 
 	for position, ref := range series {

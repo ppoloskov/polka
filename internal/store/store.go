@@ -114,6 +114,32 @@ func (s *Store) ReplaceFromStaging(ctx context.Context, build func(staging *Stor
 		cleanup()
 		return err
 	}
+	// Preserve durable monotonic book-ID floor and library registry across staging swaps.
+	if floor := s.GetMeta(ctx, bookIDHighWaterKey, "0"); floor != "" && floor != "0" {
+		if _, err := staging.db.ExecContext(ctx, `
+			INSERT INTO meta (key, value) VALUES (?, ?)
+			ON CONFLICT (key) DO UPDATE SET value = CAST(max(
+				CAST(meta.value AS INTEGER), CAST(excluded.value AS INTEGER)
+			) AS TEXT)`, bookIDHighWaterKey, floor); err != nil {
+			_ = staging.Close()
+			cleanup()
+			return err
+		}
+	}
+	if libs, err := s.ListLibraries(ctx); err == nil {
+		for _, l := range libs {
+			if _, err := staging.db.ExecContext(ctx, `
+				INSERT INTO libraries (id, name, kind, root, source_path, enabled)
+				VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT (id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
+					root=excluded.root, source_path=excluded.source_path, enabled=excluded.enabled`,
+				l.ID, l.Name, l.Kind, l.Root, l.SourcePath, boolToInt(l.Enabled)); err != nil {
+				_ = staging.Close()
+				cleanup()
+				return err
+			}
+		}
+	}
 	if err := build(staging); err != nil {
 		_ = staging.Close()
 		cleanup()
@@ -176,7 +202,10 @@ func (s *Store) migrate() error {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if version >= schemaVersion {
+	if version > schemaVersion {
+		return fmt.Errorf("database schema version %d is newer than supported version %d", version, schemaVersion)
+	}
+	if version == schemaVersion {
 		return nil
 	}
 	return db.WithTx(context.Background(), s.db, func(tx *sql.Tx) error {
@@ -189,7 +218,7 @@ func (s *Store) migrate() error {
 					return err
 				}
 			}
-			version = schemaVersion
+			version = 5
 		}
 		if version == 1 {
 			if _, err := tx.Exec(schemaV2); err != nil {
@@ -216,6 +245,12 @@ func (s *Store) migrate() error {
 			version = 5
 		}
 		if version == 5 {
+			if _, err := tx.Exec(schemaV6); err != nil {
+				return err
+			}
+			version = 6
+		}
+		if version == 6 {
 			var hasAuthorsJSON bool
 			rows, err := tx.Query(`PRAGMA table_info(books)`)
 			if err != nil {
@@ -240,8 +275,14 @@ func (s *Store) migrate() error {
 					return err
 				}
 			}
-			if _, err := tx.Exec(schemaV6Backfill); err != nil {
+			if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS genre_counts (genre_id INTEGER PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`); err != nil {
 				return err
+			}
+			var hasAuthors int
+			if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('authors', 'book_authors', 'book_genres')`).Scan(&hasAuthors); err == nil && hasAuthors == 3 {
+				if _, err := tx.Exec(schemaV7Backfill); err != nil {
+					return err
+				}
 			}
 		}
 		_, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))

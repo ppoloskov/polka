@@ -9,7 +9,7 @@ rebuild and browse.
 ## Important boundaries
 
 - `internal/db` owns shared SQLite connection profiles (`OpenRW`, `OpenRO`, `OpenBulk`), safe URI-escaped DSNs, and `WithTx`/`QueryAll`.
-- `internal/store` owns the catalog schema (v6: denormalized `books.authors_json` and materialized `genre_counts`) and query behavior (`readDB` query-only pool + `ReplaceFromStaging` atomic unjournaled swap).
+- `internal/store` owns the catalog schema (v7: persistent `libraries` + monotonic `book_id_high_water` from v6, denormalized `books.authors_json` and materialized `genre_counts` in v7) and query behavior (`readDB` query-only pool + `ReplaceFromStaging` atomic unjournaled swap).
 - `internal/auth` owns accounts, sessions, `user_identities` (OIDC/proxy), `app_passwords` (OPDS Basic Auth), and per-user state in `users.db`.
 - `internal/server/media.go` (`serveSafeImage`) is the single chokepoint for serving covers and reader images (MIME sniffing, raster allowlist, JXL pixel cap + white alpha, `ETag`, `Cache-Control: private`). Never serve raw untrusted book MIME types inline.
 - `POLKA_AUTH` is fail-closed (`required`, `public`, `demo` only); `X-Forwarded-*` and `POLKA_PROXY_AUTH` headers are strictly gated by `POLKA_TRUSTED_PROXIES`.

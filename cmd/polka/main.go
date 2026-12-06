@@ -88,6 +88,21 @@ func runServe(log *slog.Logger, args []string) error {
 	}
 	defer st.Close()
 
+	users, err := auth.Open(filepath.Join(cfg.DataDir, "users.db"))
+	if err != nil {
+		return fmt.Errorf("open users database: %w", err)
+	}
+	defer users.Close()
+
+	ctx := context.Background()
+	maxBookID, err := users.MaxBookID(ctx)
+	if err != nil {
+		return fmt.Errorf("read user book IDs: %w", err)
+	}
+	if err := st.ReserveBookIDs(ctx, maxBookID); err != nil {
+		return fmt.Errorf("reserve catalog book IDs: %w", err)
+	}
+
 	webFS, err := web.Dist()
 	if err != nil {
 		return fmt.Errorf("embedded frontend: %w", err)
@@ -111,15 +126,8 @@ func runServe(log *slog.Logger, args []string) error {
 		}
 	}
 
-	users, err := auth.Open(filepath.Join(cfg.DataDir, "users.db"))
-	if err != nil {
-		return fmt.Errorf("open users database: %w", err)
-	}
-	defer users.Close()
-
 	// First run: create an administrator with a random password unless local
 	// login is disabled and external admin groups are configured.
-	ctx := context.Background()
 	skipBootstrapAdmin := cfg.OIDC.DisableLocalLogin && (len(cfg.OIDC.AdminGroups) > 0 || len(cfg.ProxyAuth.AdminGroups) > 0)
 	if !skipBootstrapAdmin {
 		if n, err := users.UsersCount(ctx); err != nil {
@@ -223,8 +231,21 @@ func runImport(log *slog.Logger, args []string) error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer st.Close()
+	users, err := auth.Open(filepath.Join(cfg.DataDir, "users.db"))
+	if err != nil {
+		return fmt.Errorf("open users database: %w", err)
+	}
+	defer users.Close()
 
 	ctx := context.Background()
+	maxBookID, err := users.MaxBookID(ctx)
+	if err != nil {
+		return fmt.Errorf("read user book IDs: %w", err)
+	}
+	if err := st.ReserveBookIDs(ctx, maxBookID); err != nil {
+		return fmt.Errorf("reserve catalog book IDs: %w", err)
+	}
+
 	var stats store.ImportStats
 	if replace {
 		stats, err = importer.ReplaceInpx(ctx, log, st, inpxPath, filepath.Base(inpxPath), nil)
