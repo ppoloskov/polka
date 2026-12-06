@@ -180,6 +180,7 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 		mux.HandleFunc("GET /opds/genre/{code}", s.opdsAuth(s.handleOpdsGenre))
 		mux.HandleFunc("GET /opds/search", s.opdsAuth(s.handleOpdsSearch))
 		mux.HandleFunc("GET /opds/reading", s.opdsAuth(s.handleOpdsReading))
+		mux.HandleFunc("GET /opds/finished", s.opdsAuth(s.handleOpdsFinished))
 		mux.HandleFunc("GET /opds/lists", s.opdsAuth(s.handleOpdsLists))
 		mux.HandleFunc("GET /opds/lists/{id}", s.opdsAuth(s.handleOpdsListBooks))
 		mux.HandleFunc("GET /opds/collections", s.opdsAuth(s.handleOpdsCollections))
@@ -191,6 +192,7 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 		mux.HandleFunc("GET /api/v1/read/{id}/img/{imgId}", s.protected(s.handleReadImage))
 		mux.HandleFunc("GET /api/v1/read/{id}/progress", s.protected(s.handleReadProgress))
 		mux.HandleFunc("POST /api/v1/read/{id}/progress", s.protected(s.handleReadProgress))
+		mux.HandleFunc("DELETE /api/v1/read/{id}/progress", s.protected(s.maybeSyncAfter(s.handleClearProgress)))
 
 		// Frontend v2 contract: main/getBooks/*
 		mux.HandleFunc("GET /main/getBooks/getConfig", s.protected(s.handleGetConfig))
@@ -243,6 +245,7 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 	mux.HandleFunc("POST /api/v1/lists/{id}/books", s.protected(s.maybeSyncAfter(s.handleListAddBook)))
 	mux.HandleFunc("POST /api/v1/lists/{id}/books/remove", s.protected(s.maybeSyncAfter(s.handleListRemoveBook)))
 	mux.HandleFunc("POST /api/v1/books/{id}/wishlist", s.protected(s.maybeSyncAfter(s.handleWishlistToggle)))
+	mux.HandleFunc("POST /api/v1/books/{id}/finished", s.protected(s.maybeSyncAfter(s.handleFinishedToggle)))
 
 	mux.Handle("/", spaHandler(webFS))
 

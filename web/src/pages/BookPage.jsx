@@ -7,7 +7,7 @@ import RateStars from "../components/RateStars";
 import { fetchBookForm, fetchExternalEnrichment, fetchSimilarBooks } from "../api/fetchBooks";
 import Shelf from "../components/Shelf";
 import { deleteBook } from "../api/manage";
-import { fetchProgress } from "../api/reader";
+import { clearProgress, fetchProgress, setBookFinished } from "../api/reader";
 import { rateBook } from "../api/ratings";
 import { fetchLists, toggleWishlist } from "../api/lists";
 import { fetchOfflineBooks, makeOffline, removeOffline } from "../api/sync";
@@ -27,6 +27,10 @@ const BookPage = ({ user, sync }) => {
   // Офлайн-кэш (только в режиме синхронизации десктоп-клиента)
   const [isOffline, setIsOffline] = useState(false);
   const [offlineBusy, setOfflineBusy] = useState(false);
+  const [finished, setFinished] = useState(false);
+  const [finishBusy, setFinishBusy] = useState(false);
+  const [hasProgress, setHasProgress] = useState(false);
+  const [clearBusy, setClearBusy] = useState(false);
 
   useEffect(() => {
     if (!sync) return undefined;
@@ -140,12 +144,43 @@ const BookPage = ({ user, sync }) => {
       .finally(() => setRatingBusy(false));
   };
 
+  const flipFinished = () => {
+    if (finishBusy) return;
+    const next = !finished;
+    setFinishBusy(true);
+    setBookFinished(bookId, next)
+      .then((res) => setFinished(Boolean(res?.finished ?? next)))
+      .catch(() => {})
+      .finally(() => setFinishBusy(false));
+  };
+
+  const resetProgress = () => {
+    if (clearBusy) return;
+    setClearBusy(true);
+    clearProgress(bookId)
+      .then(() => {
+        setReadProgress(0);
+        setHasProgress(false);
+      })
+      .catch(() => {})
+      .finally(() => setClearBusy(false));
+  };
+
   useEffect(() => {
     let cancelled = false;
     setReadProgress(0);
+    setHasProgress(false);
+    setFinished(false);
     setListIds([]);
     fetchProgress(bookId)
-      .then((p) => !cancelled && p?.stored && setReadProgress(Number(p.progress ?? 0)))
+      .then((p) => {
+        if (cancelled || !p?.stored) return;
+        const prog = Number(p.progress ?? 0);
+        setReadProgress(prog);
+        if (prog > 0 || Number(p.chapter ?? 0) > 0 || Number(p.revision ?? 0) > 0) {
+          setHasProgress(true);
+        }
+      })
       .catch(() => {});
     if (user) {
       fetchReaderEmail()
@@ -181,6 +216,8 @@ const BookPage = ({ user, sync }) => {
         setPolkaRating(res?.polkaRating ?? null);
         setUserRating(Number(res?.userRating ?? 0));
         setListIds((res?.bookListIds ?? []).map(Number));
+        setFinished(Boolean(res?.finished));
+        if (res?.hasProgress) setHasProgress(true);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -470,6 +507,28 @@ const BookPage = ({ user, sync }) => {
             >
               {inWishlist ? t("book.wished") : t("book.wish")}
             </button>
+            {user && (
+              <button
+                type="button"
+                className={`btn btn-ghost book-page__wish ${finished ? "is-on" : ""}`}
+                onClick={flipFinished}
+                disabled={finishBusy}
+                title={finished ? t("book.finish.remove") : t("book.finish.add")}
+              >
+                {finished ? t("book.finished") : t("book.finish")}
+              </button>
+            )}
+            {user && (hasProgress || readProgress > 0) && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={resetProgress}
+                disabled={clearBusy}
+                title={t("book.clearProgress.hint")}
+              >
+                {t("book.clearProgress")}
+              </button>
+            )}
             {sync && (
               <button
                 type="button"

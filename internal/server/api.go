@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -108,6 +109,10 @@ func (s *Server) handleGetHomeShelves(w http.ResponseWriter, r *http.Request) {
 		}
 		personal = append(personal, s.recShelves(r, u.ID, limit)...)
 		out = append(personal, out...)
+		if finished := s.finishedShelf(r, u.ID, limit); finished != nil {
+			finished["title"] = tr(lang, "shelf.finished")
+			out = append(out, finished)
+		}
 	}
 	// Collections ("100 books by Forbes"…) go between personal and shared shelves.
 	if cs := s.collectionShelves(r, limit); len(cs) > 0 {
@@ -137,6 +142,25 @@ func (s *Server) wishlistShelf(r *http.Request, userID int64, limit int) map[str
 	}
 	return map[string]any{
 		"id": "wishlist", "title": wl.Name, "books": booksJSON(books), "hasMore": hasMore,
+	}
+}
+
+// finishedShelf is the "Finished" shelf, if the user has any finished books.
+func (s *Server) finishedShelf(r *http.Request, userID int64, limit int) map[string]any {
+	ids, err := s.users.FinishedBookIDs(r.Context(), userID, limit+1, 0)
+	if err != nil || len(ids) == 0 {
+		return nil
+	}
+	hasMore := len(ids) > limit
+	if hasMore {
+		ids = ids[:limit]
+	}
+	books, err := s.st.BooksByIDs(r.Context(), ids)
+	if err != nil || len(books) == 0 {
+		return nil
+	}
+	return map[string]any{
+		"id": "finished", "title": "Finished", "books": booksJSON(books), "hasMore": hasMore,
 	}
 }
 
@@ -191,6 +215,16 @@ func (s *Server) handleGetShelfBooks(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if slug, ok := strings.CutPrefix(shelfID, collectionShelfPrefix); ok {
 		books, title, err = s.collectionShelfBooks(r.Context(), slug, limit+1, offset)
+	} else if shelfID == "finished" {
+		if u := s.currentUser(r); u != nil {
+			ids, ferr := s.users.FinishedBookIDs(r.Context(), u.ID, limit+1, offset)
+			if ferr != nil {
+				err = ferr
+			} else {
+				books, err = s.st.BooksByIDs(r.Context(), ids)
+			}
+			title = tr(reqLang(r), "shelf.finished")
+		}
 	} else {
 		books, title, err = s.st.ShelfBooks(r.Context(), shelfID, limit+1, offset)
 	}
@@ -376,6 +410,13 @@ func (s *Server) handleGetBookForm(w http.ResponseWriter, r *http.Request) {
 		if listIDs, err := s.users.BookListIDs(r.Context(), u.ID, d.ID); err == nil {
 			resp["bookListIds"] = listIDs
 		}
+		if fin, err := s.users.IsFinished(r.Context(), u.ID, d.ID); err == nil {
+			resp["finished"] = fin
+		}
+		if prog, err := s.users.GetProgress(r.Context(), u.ID, d.ID); err == nil {
+			resp["hasProgress"] = true
+			resp["readingProgress"] = prog.Overall
+		}
 	}
 
 	if s.lib != nil {
@@ -458,12 +499,47 @@ func formatDisposition(disp, filename string) string {
 	return disp
 }
 
+// downloadFilename builds a human-readable filename:
+// "Author - Series NN - Title.ext" (omitting empty segments and sanitizing
+// characters forbidden on common filesystems).
+func downloadFilename(f *store.BookFile, ext string) string {
+	var parts []string
+	if a := strings.TrimSpace(f.AuthorNames); a != "" {
+		parts = append(parts, a)
+	}
+	if s := strings.TrimSpace(f.SeriesTitle); s != "" {
+		if f.SeqNumber > 0 {
+			parts = append(parts, fmt.Sprintf("%s %02d", s, f.SeqNumber))
+		} else {
+			parts = append(parts, s)
+		}
+	}
+	if t := strings.TrimSpace(f.Title); t != "" {
+		parts = append(parts, t)
+	}
+	base := strings.Join(parts, " - ")
+	if base == "" {
+		base = f.File
+	}
+	base = sanitizeFileName(base)
+	if runes := []rune(base); len(runes) > 180 {
+		base = strings.TrimSpace(string(runes[:180]))
+	}
+	if base == "" {
+		base = "book"
+	}
+	if ext != "" {
+		return base + "." + strings.TrimPrefix(ext, ".")
+	}
+	return base
+}
+
 func (s *Server) handleBookDownload(w http.ResponseWriter, r *http.Request) {
 	f := s.bookFileOr404(w, r)
 	if f == nil {
 		return
 	}
-	rc, size, err := s.lib.Open(f.Folder, f.File, f.Ext)
+	rc, size, err := s.lib.OpenForDownload(f.Folder, f.File, f.Ext)
 	if err != nil {
 		s.apiError(w, err)
 		return
@@ -476,7 +552,7 @@ func (s *Server) handleBookDownload(w http.ResponseWriter, r *http.Request) {
 		disposition = "inline"
 	}
 	w.Header().Set("Content-Type", contentTypeFor(f.Ext))
-	w.Header().Set("Content-Disposition", formatDisposition(disposition, f.File+"."+f.Ext))
+	w.Header().Set("Content-Disposition", formatDisposition(disposition, downloadFilename(f, f.Ext)))
 	if size > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	}
@@ -490,7 +566,7 @@ func (s *Server) handleBookZip(w http.ResponseWriter, r *http.Request) {
 	if f == nil {
 		return
 	}
-	rc, size, err := s.lib.Open(f.Folder, f.File, f.Ext)
+	rc, size, err := s.lib.OpenForDownload(f.Folder, f.File, f.Ext)
 	if err != nil {
 		s.apiError(w, err)
 		return
@@ -504,7 +580,7 @@ func (s *Server) handleBookZip(w http.ResponseWriter, r *http.Request) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	tee := &digestTee{}
-	entry, err := zw.Create(f.File + "." + f.Ext)
+	entry, err := zw.Create(downloadFilename(f, f.Ext))
 	var copied int64
 	if err == nil {
 		copied, err = io.Copy(io.MultiWriter(entry, tee), io.LimitReader(rc, 64<<20))
@@ -520,7 +596,7 @@ func (s *Server) handleBookZip(w http.ResponseWriter, r *http.Request) {
 	s.recordDigest(tee, f.ID, size, copied)
 
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", formatDisposition("attachment", f.File+"."+f.Ext+".zip"))
+	w.Header().Set("Content-Disposition", formatDisposition("attachment", downloadFilename(f, f.Ext+".zip")))
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	_, _ = w.Write(buf.Bytes())
 }
@@ -548,7 +624,7 @@ func (s *Server) handleBookCompact(w http.ResponseWriter, r *http.Request) {
 	}
 	compact := library.StripBinaries(data)
 	w.Header().Set("Content-Type", contentTypeFor("fb2"))
-	w.Header().Set("Content-Disposition", formatDisposition("attachment", f.File+".compact.fb2"))
+	w.Header().Set("Content-Disposition", formatDisposition("attachment", downloadFilename(f, "compact.fb2")))
 	_, _ = w.Write(compact)
 }
 

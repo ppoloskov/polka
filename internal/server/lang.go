@@ -22,6 +22,7 @@ func reqLang(r *http.Request) string {
 var serverStrings = map[string]map[string]string{
 	"ru": {
 		"shelf.reading":        "Читаю сейчас",
+		"shelf.finished":       "Прочитано",
 		"shelf.wishlist":       "Хочу прочитать",
 		"shelf.offline":        "Доступно офлайн",
 		"shelf.series_next":    "Продолжить серии",
@@ -40,6 +41,8 @@ var serverStrings = map[string]map[string]string{
 		"opds.genres.sub":      "Книги по жанрам",
 		"opds.reading":         "Читаю сейчас",
 		"opds.reading.sub":     "Книги с сохранённой позицией чтения",
+		"opds.finished":        "Прочитано",
+		"opds.finished.sub":    "Прочитанные книги",
 		"opds.lists":           "Мои полки",
 		"opds.lists.sub":       "Избранное и пользовательские полки",
 		"opds.collections":     "Подборки",
@@ -55,6 +58,7 @@ var serverStrings = map[string]map[string]string{
 	},
 	"en": {
 		"shelf.reading":        "Reading now",
+		"shelf.finished":       "Finished",
 		"shelf.wishlist":       "Want to read",
 		"shelf.offline":        "Available offline",
 		"shelf.series_next":    "Continue the series",
@@ -73,6 +77,8 @@ var serverStrings = map[string]map[string]string{
 		"opds.genres.sub":      "Books by genre",
 		"opds.reading":         "Reading now",
 		"opds.reading.sub":     "Books with saved reading position",
+		"opds.finished":        "Finished",
+		"opds.finished.sub":    "Finished books",
 		"opds.lists":           "My shelves",
 		"opds.lists.sub":       "Wishlist and custom book shelves",
 		"opds.collections":     "Collections",

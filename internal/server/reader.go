@@ -300,3 +300,46 @@ func (s *Server) handleReadProgress(w http.ResponseWriter, r *http.Request) {
 		"progress": p.Overall, "locator": locator, "document": document, "revision": p.Revision,
 	})
 }
+
+// DELETE /api/v1/read/{id}/progress — clears the user's saved reading position.
+func (s *Server) handleClearProgress(w http.ResponseWriter, r *http.Request) {
+	u := s.requireUser(w, r)
+	if u == nil {
+		return
+	}
+	bookID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if err := s.users.ClearProgress(r.Context(), u.ID, bookID); err != nil {
+		s.apiError(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// POST /api/v1/books/{id}/finished {finished} — marks or unmarks a book as finished.
+func (s *Server) handleFinishedToggle(w http.ResponseWriter, r *http.Request) {
+	u := s.requireUser(w, r)
+	if u == nil {
+		return
+	}
+	bookID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	var req struct {
+		Finished bool `json:"finished"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid body", http.StatusBadRequest)
+		return
+	}
+	if err := s.users.SetFinished(r.Context(), u.ID, bookID, req.Finished); err != nil {
+		s.apiError(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "finished": req.Finished})
+}

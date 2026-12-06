@@ -5,8 +5,10 @@ package library
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"html"
 	"io"
 	"os"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/bodgit/sevenzip"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/vestigiumincaligne/polka/internal/ppmd8"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -278,6 +281,101 @@ func (l *Library) Open(folder, file, ext string) (io.ReadCloser, int64, error) {
 	return nil, 0, fmt.Errorf("%w: %q — %s", ErrNoFile, name, strings.Join(tried, "; "))
 }
 
+// OpenForDownload opens a book for download, embedding a Flibusta sidecar
+// cover into FB2 files that lack an embedded cover. When no sidecar cover
+// applies it streams directly from Open without buffering.
+func (l *Library) OpenForDownload(folder, file, ext string) (io.ReadCloser, int64, error) {
+	rc, size, err := l.Open(folder, file, ext)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !strings.EqualFold(ext, "fb2") {
+		return rc, size, nil
+	}
+	coverData, coverMime, ok, err := l.sidecarCover(folder, file)
+	if err != nil || !ok || len(coverData) == 0 {
+		return rc, size, nil
+	}
+	coverData, coverMime, err = normalizeCover(coverData, coverMime)
+	if err != nil || len(coverData) == 0 {
+		return rc, size, nil
+	}
+	raw, err := boundedReadAll(rc, maxBookBytes)
+	rc.Close()
+	if err != nil {
+		return nil, 0, err
+	}
+	out := EmbedCoverIntoFB2(raw, coverData, coverMime)
+	return io.NopCloser(bytes.NewReader(out)), int64(len(out)), nil
+}
+
+// EmbedCoverIntoFB2 injects a cover image into an FB2 document when it does
+// not already contain a <coverpage> element.
+func EmbedCoverIntoFB2(raw, cover []byte, coverMime string) []byte {
+	if len(raw) == 0 || len(cover) == 0 {
+		return raw
+	}
+	lower := bytes.ToLower(raw)
+	if bytes.Contains(lower, []byte("<coverpage")) {
+		return raw
+	}
+	tiEnd := bytes.Index(lower, []byte("</title-info>"))
+	fbEnd := bytes.LastIndex(lower, []byte("</fictionbook>"))
+	if tiEnd < 0 || fbEnd < 0 || fbEnd < tiEnd {
+		return raw
+	}
+	if coverMime == "" {
+		coverMime = sniffImageMime(cover)
+	}
+	imgExt := "jpg"
+	switch coverMime {
+	case "image/png":
+		imgExt = "png"
+	case "image/gif":
+		imgExt = "gif"
+	case "image/webp":
+		imgExt = "webp"
+	}
+	coverID := "polka-cover." + imgExt
+
+	prefix := "l"
+	fbStart := bytes.Index(lower, []byte("<fictionbook"))
+	var out bytes.Buffer
+	out.Grow(len(raw) + base64.StdEncoding.EncodedLen(len(cover)) + 256)
+	needXlink := false
+	fbTagEnd := -1
+	if fbStart >= 0 {
+		if relEnd := bytes.IndexByte(raw[fbStart:], '>'); relEnd > 0 {
+			fbTagEnd = fbStart + relEnd
+			header := lower[fbStart:fbTagEnd]
+			if !bytes.Contains(header, []byte("xmlns:l=")) {
+				if bytes.Contains(header, []byte("xmlns:xlink=")) {
+					prefix = "xlink"
+				} else {
+					needXlink = true
+				}
+			}
+		}
+	}
+
+	if needXlink && fbTagEnd > 0 {
+		out.Write(raw[:fbTagEnd])
+		out.WriteString(` xmlns:l="http://www.w3.org/1999/xlink"`)
+		out.Write(raw[fbTagEnd:tiEnd])
+	} else {
+		out.Write(raw[:tiEnd])
+	}
+	fmt.Fprintf(&out, `<coverpage><image %s:href="#%s"/></coverpage>`, prefix, coverID)
+	out.Write(raw[tiEnd:fbEnd])
+	fmt.Fprintf(&out, "\n<binary id=%q content-type=%q>", coverID, coverMime)
+	enc := base64.NewEncoder(base64.StdEncoding, &out)
+	_, _ = enc.Write(cover)
+	_ = enc.Close()
+	out.WriteString("</binary>\n")
+	out.Write(raw[fbEnd:])
+	return out.Bytes()
+}
+
 func (l *Library) getArchive(rootFS *os.Root, rel string) (*cachedArchive, error) {
 	if a, ok := l.archivePool.Get(rel); ok {
 		if fi, err := rootFS.Stat(rel); err == nil && fi.Size() == a.size && fi.ModTime().Equal(a.modTime) {
@@ -337,12 +435,41 @@ func (l *Library) getArchive(rootFS *os.Root, rel string) (*cachedArchive, error
 		}
 		for _, entry := range zr.File {
 			e := entry
-			addEntry(archiveEntry{name: e.Name, size: int64(e.UncompressedSize64), open: e.Open})
+			addEntry(archiveEntry{name: e.Name, size: int64(e.UncompressedSize64), open: func() (io.ReadCloser, error) {
+				return openZipEntry(e)
+			}})
 		}
 	}
 	arch.refs = 1
 	l.archivePool.Add(rel, arch)
 	return arch, nil
+}
+
+const zipMethodPPMd = 98
+
+func openZipEntry(e *zip.File) (io.ReadCloser, error) {
+	if e.Method != zipMethodPPMd {
+		return e.Open()
+	}
+	if e.UncompressedSize64 > uint64(maxBookBytes) {
+		return nil, fmt.Errorf("ppmd entry %q exceeds %d bytes", e.Name, maxBookBytes)
+	}
+	rc, err := e.OpenRaw()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := boundedReadAll(rc, maxBookBytes)
+	if err != nil {
+		return nil, err
+	}
+	data, err := ppmd8.Decode(raw, int64(e.UncompressedSize64))
+	if err != nil {
+		return nil, err
+	}
+	if e.CRC32 != 0 && crc32.ChecksumIEEE(data) != e.CRC32 {
+		return nil, fmt.Errorf("ppmd entry %q: CRC32 mismatch", e.Name)
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
 func (l *Library) openFromArchive(rootFS *os.Root, rel, name string) (io.ReadCloser, int64, error) {

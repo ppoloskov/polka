@@ -374,6 +374,9 @@ func (s *Server) handleOpdsRoot(w http.ResponseWriter, r *http.Request) {
 				"reading", tr(lang, "opds.reading"), tr(lang, "opds.reading.sub"), "/opds/reading", opdsAcqType,
 			},
 			struct{ id, title, sub, href, typ string }{
+				"finished", tr(lang, "opds.finished"), tr(lang, "opds.finished.sub"), "/opds/finished", opdsAcqType,
+			},
+			struct{ id, title, sub, href, typ string }{
 				"lists", tr(lang, "opds.lists"), tr(lang, "opds.lists.sub"), "/opds/lists", opdsNavType,
 			},
 		)
@@ -550,6 +553,32 @@ func (s *Server) handleOpdsReading(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeFeed(w, s.acquisitionFeed(r, "urn:polka:reading", tr(reqLang(r), "opds.reading"), "/opds/reading", 0, books, false))
+}
+
+// GET /opds/finished — books marked as finished (login required, paginated).
+func (s *Server) handleOpdsFinished(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		w.Header().Set("WWW-Authenticate", `Basic realm="Polka", charset="UTF-8"`)
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	page := opdsPage(r)
+	ids, err := s.users.FinishedBookIDs(r.Context(), u.ID, opdsPageSize+1, page*opdsPageSize)
+	if err != nil {
+		s.apiError(w, err)
+		return
+	}
+	hasMore := len(ids) > opdsPageSize
+	if hasMore {
+		ids = ids[:opdsPageSize]
+	}
+	books, err := s.st.BooksByIDs(r.Context(), ids)
+	if err != nil {
+		s.apiError(w, err)
+		return
+	}
+	s.writeFeed(w, s.acquisitionFeed(r, "urn:polka:finished", tr(reqLang(r), "opds.finished"), "/opds/finished", page, books, hasMore))
 }
 
 func opdsListTitle(l auth.List, lang string) string {

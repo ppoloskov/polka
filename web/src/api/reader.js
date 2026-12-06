@@ -1,4 +1,4 @@
-import { getJson, postJson } from "./api";
+import { apiFetch, getJson, postJson } from "./api";
 import { safeStorage } from "../utils/safeStorage";
 
 export const fetchReadMeta = (bookId, { signal } = {}) =>
@@ -51,3 +51,9 @@ export const saveFB2Progress = (bookId, position, revision, digest) =>
     revision,
     digest,
   });
+
+export const clearProgress = (bookId) =>
+  apiFetch(`api/v1/read/${bookId}/progress`, { method: "DELETE" }).then((r) => r.json());
+
+export const setBookFinished = (bookId, finished) =>
+  postJson(`api/v1/books/${bookId}/finished`, { finished });

@@ -110,7 +110,7 @@ func (s *Server) handleSendBook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "library dir is not configured", http.StatusNotFound)
 		return
 	}
-	rc, size, err := s.lib.Open(f.Folder, f.File, f.Ext)
+	rc, size, err := s.lib.OpenForDownload(f.Folder, f.File, f.Ext)
 	if err != nil {
 		s.apiError(w, err)
 		return
@@ -126,12 +126,11 @@ func (s *Server) handleSendBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	d, _ := s.st.BookDetails(r.Context(), bookID)
-	title := f.File
-	if d != nil && d.Title != "" {
-		title = d.Title
+	title := f.Title
+	if title == "" {
+		title = f.File
 	}
-	name := sanitizeFileName(title) + "." + f.Ext
+	name := downloadFilename(f, f.Ext)
 	cfg := s.smtpConfig(r)
 	if err := cfg.Send(to, title, "Polka — "+title, name, data); err != nil {
 		s.log.Warn("send book", "book", bookID, "error", err)

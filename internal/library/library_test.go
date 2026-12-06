@@ -679,3 +679,59 @@ func TestTransientCoverErrorNotNegativelyCached(t *testing.T) {
 		t.Errorf("after fixing transient error: (%d, %q, %v)", len(data), mime, err)
 	}
 }
+
+func TestPPMdZipOpenAndSidecarCoverEmbedding(t *testing.T) {
+	root := t.TempDir()
+	booksBytes, err := os.ReadFile("testdata/ppmd-books.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	coversBytes, err := os.ReadFile("testdata/ppmd-covers.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ppmd.zip"), booksBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "covers"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "covers", "ppmd.zip"), coversBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	l := New(root)
+	defer l.Close()
+
+	// Open book 2 from Method-98 PPMd ZIP.
+	rc, _, err := l.Open("ppmd.zip", "2", "fb2")
+	if err != nil {
+		t.Fatalf("Open PPMd book: %v", err)
+	}
+	raw, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || !bytes.Contains(raw, []byte("<FictionBook")) {
+		t.Fatalf("PPMd book content invalid: %v (%d bytes)", err, len(raw))
+	}
+
+	// Read sidecar cover 1 from Method-98 PPMd covers ZIP.
+	cov, mime, err := l.Cover(1, "ppmd.zip", "1", "fb2")
+	if err != nil || mime != "image/png" || len(cov) == 0 {
+		t.Fatalf("PPMd sidecar cover: (%d, %q, %v)", len(cov), mime, err)
+	}
+
+	// OpenForDownload embeds sidecar cover when FB2 has no <coverpage>.
+	noCoverFB2 := `<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>No Cover</book-title></title-info></description><body><section><p>Hi</p></section></body></FictionBook>`
+	embedded := EmbedCoverIntoFB2([]byte(noCoverFB2), pngBytes, "image/png")
+	meta, err := ParseFB2(bytes.NewReader(embedded), true)
+	if err != nil {
+		t.Fatalf("ParseFB2 after EmbedCoverIntoFB2: %v", err)
+	}
+	if !bytes.Equal(meta.Cover, pngBytes) {
+		t.Errorf("embedded cover mismatch: got %d bytes, want %d", len(meta.Cover), len(pngBytes))
+	}
+	// Already has <coverpage>: must be a no-op.
+	if again := EmbedCoverIntoFB2(embedded, pngBytes, "image/png"); !bytes.Equal(again, embedded) {
+		t.Error("EmbedCoverIntoFB2 modified FB2 that already had a coverpage")
+	}
+}

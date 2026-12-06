@@ -24,7 +24,19 @@ CREATE TABLE IF NOT EXISTS reading_progress (
 	PRIMARY KEY (user_id, book_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_progress_updated ON reading_progress (user_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS finished_books (
+	user_id     INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	book_id     INTEGER NOT NULL,
+	finished_at TEXT NOT NULL DEFAULT (datetime('now')),
+	PRIMARY KEY (user_id, book_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_finished_updated ON finished_books (user_id, finished_at);
 `
+
+// FinishedThreshold is the reading progress fraction at which a book is
+// automatically marked as finished.
+const FinishedThreshold = 0.97
 
 // migrateProgress upgrades old user databases without losing their bookmarks.
 func migrateProgress(db *sql.DB) error {
@@ -81,14 +93,77 @@ type Progress struct {
 // saves within the same second (e.g. right before and after going
 // offline) would compare equal and the later one would be dropped.
 func (s *Service) SaveProgress(ctx context.Context, userID, bookID int64, p Progress) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO reading_progress (user_id, book_id, chapter, position, overall, locator, revision, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, 1, strftime('%Y-%m-%d %H:%M:%f', 'now'))
-		ON CONFLICT (user_id, book_id) DO UPDATE
-		SET chapter = excluded.chapter, position = excluded.position,
-		    overall = excluded.overall, locator = excluded.locator, revision = reading_progress.revision + 1, updated_at = excluded.updated_at`,
-		userID, bookID, p.Chapter, p.Position, p.Overall, p.Locator)
+	return withTx(ctx, s.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO reading_progress (user_id, book_id, chapter, position, overall, locator, revision, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, 1, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+			ON CONFLICT (user_id, book_id) DO UPDATE
+			SET chapter = excluded.chapter, position = excluded.position,
+			    overall = excluded.overall, locator = excluded.locator, revision = reading_progress.revision + 1, updated_at = excluded.updated_at`,
+			userID, bookID, p.Chapter, p.Position, p.Overall, p.Locator); err != nil {
+			return err
+		}
+		if p.Overall >= FinishedThreshold {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO finished_books (user_id, book_id, finished_at)
+				VALUES (?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))`, userID, bookID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ClearProgress removes the user's saved reading position so the book leaves "Reading now".
+func (s *Service) ClearProgress(ctx context.Context, userID, bookID int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM reading_progress WHERE user_id = ? AND book_id = ?`, userID, bookID)
 	return err
+}
+
+// SetFinished marks or unmarks a book as finished for the user.
+func (s *Service) SetFinished(ctx context.Context, userID, bookID int64, finished bool) error {
+	if finished {
+		_, err := s.db.ExecContext(ctx, `
+			INSERT INTO finished_books (user_id, book_id, finished_at)
+			VALUES (?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+			ON CONFLICT (user_id, book_id) DO UPDATE SET finished_at = excluded.finished_at`,
+			userID, bookID)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM finished_books WHERE user_id = ? AND book_id = ?`, userID, bookID)
+	return err
+}
+
+// IsFinished reports whether the user has marked the book as finished.
+func (s *Service) IsFinished(ctx context.Context, userID, bookID int64) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT count(*) FROM finished_books WHERE user_id = ? AND book_id = ?`,
+		userID, bookID).Scan(&n)
+	return n > 0, err
+}
+
+// FinishedBookIDs returns book IDs finished by the user, most recently finished first.
+func (s *Service) FinishedBookIDs(ctx context.Context, userID int64, limit, offset int) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT book_id FROM finished_books
+		WHERE user_id = ?
+		ORDER BY finished_at DESC LIMIT ? OFFSET ?`, userID, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (s *Service) GetProgress(ctx context.Context, userID, bookID int64) (Progress, error) {
@@ -103,12 +178,17 @@ func (s *Service) GetProgress(ctx context.Context, userID, bookID int64) (Progre
 }
 
 // ListProgress returns the user's recently read books (newest first).
-// Finished books (overall ~1) are not shown.
+// Finished books (explicitly marked or overall >= 97%) are excluded.
 func (s *Service) ListProgress(ctx context.Context, userID int64, limit int) ([]Progress, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT book_id, chapter, position, overall FROM reading_progress
-		WHERE user_id = ? AND overall < 0.98
-		ORDER BY updated_at DESC LIMIT ?`, userID, limit)
+		SELECT rp.book_id, rp.chapter, rp.position, rp.overall
+		FROM reading_progress rp
+		WHERE rp.user_id = ? AND rp.overall < ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM finished_books fb
+			WHERE fb.user_id = rp.user_id AND fb.book_id = rp.book_id
+		  )
+		ORDER BY rp.updated_at DESC LIMIT ?`, userID, FinishedThreshold, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -164,6 +244,13 @@ func (s *Service) SaveBridgedProgress(ctx context.Context, userID, bookID int64,
 			userID, ko.Document, ko.Progress, ko.Percentage, ko.Device, ko.DeviceID, ts)
 		if err != nil {
 			return 0, fmt.Errorf("sync position: %w", err)
+		}
+	}
+	if p.Overall >= FinishedThreshold {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO finished_books (user_id, book_id, finished_at)
+			VALUES (?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))`, userID, bookID); err != nil {
+			return 0, fmt.Errorf("mark finished: %w", err)
 		}
 	}
 	return revision, tx.Commit()

@@ -25,6 +25,7 @@ func (s *Server) userSeeds(r *http.Request, userID int64) (seeds, exclude []int6
 		}
 	}
 	rated, _ := s.users.RatedBookIDs(ctx, userID, 0)
+	finished, _ := s.users.FinishedBookIDs(ctx, userID, 200, 0)
 
 	seen := map[int64]bool{}
 	add := func(dst *[]int64, ids []int64, cap int) {
@@ -42,9 +43,10 @@ func (s *Server) userSeeds(r *http.Request, userID int64) (seeds, exclude []int6
 	add(&seeds, liked, 60)
 	add(&seeds, listed, 60)
 	add(&seeds, reading, 60)
+	add(&seeds, finished, 60)
 
 	excludeSeen := map[int64]bool{}
-	for _, ids := range [][]int64{rated, listed, reading} {
+	for _, ids := range [][]int64{rated, listed, reading, finished} {
 		for _, id := range ids {
 			if !excludeSeen[id] {
 				excludeSeen[id] = true

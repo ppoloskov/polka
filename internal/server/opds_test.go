@@ -407,3 +407,117 @@ func TestOpdsBookInfoCoverAnnotationAndCustomShelves(t *testing.T) {
 		t.Errorf("/opds/collections/%s missing book/annotation", colOut.Slug)
 	}
 }
+
+func TestFinishedClearProgressAndDownloadFilenames(t *testing.T) {
+	ts, client, _ := newManageServer(t)
+
+	resp := uploadFiles(t, client, ts.URL+"/admin/books/upload", map[string][]byte{
+		"voyna.fb2": []byte(opdsRichFB2),
+	}, nil)
+	var up map[string][]uploadResult
+	if err := json.NewDecoder(resp.Body).Decode(&up); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	bookID := up["results"][0].BookID
+	idStr := itoa64(bookID)
+
+	// 1. Human-readable download filenames for FB2 and ZIP.
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/Images/fb2/" + idStr, "Война и мир"},
+		{"/Images/zip/" + idStr, ".fb2.zip"},
+	} {
+		r, err := client.Get(ts.URL + tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		cd := r.Header.Get("Content-Disposition")
+		if r.StatusCode != 200 || !strings.Contains(cd, "attachment") {
+			t.Fatalf("GET %s -> %d cd=%q", tc.path, r.StatusCode, cd)
+		}
+		// RFC 5987 filename* carries UTF-8 percent-encoded Cyrillic; unescape to verify human-readable name.
+		unescaped, _ := url.QueryUnescape(cd)
+		if !strings.Contains(unescaped, tc.want) {
+			t.Errorf("GET %s Content-Disposition %q missing %q", tc.path, unescaped, tc.want)
+		}
+	}
+
+	// 2. Save 50% progress -> appears in /opds/reading; DELETE progress -> disappears.
+	postJSON(t, client, ts.URL+"/api/v1/read/"+idStr+"/progress", map[string]any{
+		"chapter": 1, "position": 0.5, "progress": 0.5,
+	}).Body.Close()
+
+	plain := &http.Client{}
+	getOpds := func(path string) string {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req.Header.Set("Accept-Language", "ru")
+		req.SetBasicAuth("admin", "secret123")
+		r, err := plain.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		b, _ := io.ReadAll(r.Body)
+		if r.StatusCode != 200 {
+			t.Fatalf("GET %s -> %d", path, r.StatusCode)
+		}
+		return string(b)
+	}
+
+	if !strings.Contains(getOpds("/opds/reading"), "Война и мир") {
+		t.Fatal("book at 50% missing from /opds/reading")
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/read/"+idStr+"/progress", nil)
+	delResp, err := client.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != 200 {
+		t.Fatalf("DELETE progress -> %d", delResp.StatusCode)
+	}
+	if strings.Contains(getOpds("/opds/reading"), "Война и мир") {
+		t.Fatal("book still in /opds/reading after clearing progress")
+	}
+
+	// 3. Save 97% progress -> auto-marked finished; appears in /opds/finished and Home finished shelf, excluded from /opds/reading.
+	postJSON(t, client, ts.URL+"/api/v1/read/"+idStr+"/progress", map[string]any{
+		"chapter": 5, "position": 0.97, "progress": 0.97,
+	}).Body.Close()
+
+	if strings.Contains(getOpds("/opds/reading"), "Война и мир") {
+		t.Error("finished book (97%) must not appear in /opds/reading")
+	}
+	if !strings.Contains(getOpds("/opds/finished"), "Война и мир") {
+		t.Error("finished book (97%) missing from /opds/finished")
+	}
+	if !strings.Contains(getOpds("/opds"), "/opds/finished") {
+		t.Error("/opds root missing /opds/finished")
+	}
+
+	// Home shelves include "finished" shelf.
+	homeResp, err := client.Get(ts.URL + "/main/getBooks/getHomeShelves")
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeBody, _ := io.ReadAll(homeResp.Body)
+	homeResp.Body.Close()
+	if !strings.Contains(string(homeBody), `"id":"finished"`) {
+		t.Errorf("home shelves missing finished shelf: %s", string(homeBody))
+	}
+
+	// Manual toggle off -> leaves /opds/finished; toggle on -> returns.
+	postJSON(t, client, ts.URL+"/api/v1/books/"+idStr+"/finished", map[string]any{"finished": false}).Body.Close()
+	if strings.Contains(getOpds("/opds/finished"), "Война и мир") {
+		t.Error("unmarked book still in /opds/finished")
+	}
+	postJSON(t, client, ts.URL+"/api/v1/books/"+idStr+"/finished", map[string]any{"finished": true}).Body.Close()
+	if !strings.Contains(getOpds("/opds/finished"), "Война и мир") {
+		t.Error("manually marked book missing from /opds/finished")
+	}
+}

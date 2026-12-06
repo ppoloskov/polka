@@ -40,12 +40,15 @@ type Book struct {
 
 // BookFile holds the data needed to serve a book file.
 type BookFile struct {
-	ID     int64
-	Title  string
-	Folder string
-	File   string
-	Ext    string
-	Size   int64
+	ID          int64
+	Title       string
+	AuthorNames string
+	SeriesTitle string
+	SeqNumber   int
+	Folder      string
+	File        string
+	Ext         string
+	Size        int64
 }
 
 // BookDetails is the full book card.
@@ -124,6 +127,12 @@ func applyAuthorsJSON(b *Book, raw string) {
 		names[i] = r.Name
 	}
 	b.AuthorNames = strings.Join(names, ", ")
+}
+
+func authorNamesFromJSON(raw string) string {
+	var b Book
+	applyAuthorsJSON(&b, raw)
+	return b.AuthorNames
 }
 
 func scanBookRow(rows *sql.Rows) (Book, error) {
@@ -533,14 +542,24 @@ func (s *Store) BookFile(ctx context.Context, bookID int64) (*BookFile, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var f BookFile
+	var authorsJSON string
 	err := s.readDB.QueryRowContext(ctx, `
-		SELECT b.id, b.title, fo.name, b.file, b.ext, b.size
-		FROM books b JOIN folders fo ON fo.id = b.folder_id
-		WHERE b.id = ? AND b.deleted = 0`, bookID).Scan(&f.ID, &f.Title, &f.Folder, &f.File, &f.Ext, &f.Size)
+		SELECT b.id, b.title, b.authors_json, coalesce(s.title, ''), coalesce(b.series_num, 0),
+		       fo.name, b.file, b.ext, b.size
+		FROM books b
+		JOIN folders fo ON fo.id = b.folder_id
+		LEFT JOIN series s ON s.id = b.series_id
+		WHERE b.id = ? AND b.deleted = 0`, bookID).Scan(
+		&f.ID, &f.Title, &authorsJSON, &f.SeriesTitle, &f.SeqNumber,
+		&f.Folder, &f.File, &f.Ext, &f.Size)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return &f, err
+	if err != nil {
+		return nil, err
+	}
+	f.AuthorNames = authorNamesFromJSON(authorsJSON)
+	return &f, nil
 }
 
 func (s *Store) AuthorsByPrefix(ctx context.Context, lo, hi string, limit, offset int) ([]AuthorEntry, error) {
@@ -620,12 +639,21 @@ func (s *Store) BookFilesByIDs(ctx context.Context, ids []int64) ([]BookFile, er
 	var files []BookFile
 	for chunk := range slices.Chunk(uniqueIDs(ids), idChunkSize) {
 		part, err := db.QueryAll(ctx, s.readDB, `
-			SELECT b.id, b.title, fo.name, b.file, b.ext, b.size
-			FROM books b JOIN folders fo ON fo.id = b.folder_id
+			SELECT b.id, b.title, b.authors_json, coalesce(s.title, ''), coalesce(b.series_num, 0),
+			       fo.name, b.file, b.ext, b.size
+			FROM books b
+			JOIN folders fo ON fo.id = b.folder_id
+			LEFT JOIN series s ON s.id = b.series_id
 			WHERE b.deleted = 0 AND b.id IN (`+placeholders(len(chunk))+`)`,
 			func(r *sql.Rows) (BookFile, error) {
 				var f BookFile
-				return f, r.Scan(&f.ID, &f.Title, &f.Folder, &f.File, &f.Ext, &f.Size)
+				var authorsJSON string
+				if err := r.Scan(&f.ID, &f.Title, &authorsJSON, &f.SeriesTitle, &f.SeqNumber,
+					&f.Folder, &f.File, &f.Ext, &f.Size); err != nil {
+					return f, err
+				}
+				f.AuthorNames = authorNamesFromJSON(authorsJSON)
+				return f, nil
 			}, idsToArgs(chunk)...)
 		if err != nil {
 			return nil, err
