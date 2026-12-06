@@ -61,3 +61,46 @@
     gap: 16px 10px;
   }
 }
+
+.booklist-page__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.booklist-page__views {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.booklist-page__group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.booklist-page__group h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.booklist-page__grid--list {
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.booklist-page__grid--list .book-card {
+  flex-direction: row;
+  align-items: center;
+  padding: 10px 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.booklist-page__grid--list .book-card__cover-link {
+  width: 48px;
+  flex-shrink: 0;
+}

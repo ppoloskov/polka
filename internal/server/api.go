@@ -561,7 +561,13 @@ func (s *Server) handleBookDownload(w http.ResponseWriter, r *http.Request) {
 	copied, _ := io.Copy(io.MultiWriter(w, tee), rc)
 	s.recordDigest(tee, f.ID, size, copied)
 	if copied == size && copied > 0 {
-		s.recordFilenameDigest(f.ID, fname, f.File+"."+f.Ext)
+		titleName := sanitizeFileName(f.Title)
+		s.recordFilenameDigest(f.ID,
+			fname,
+			f.File+"."+f.Ext,
+			f.Title+"."+f.Ext,
+			titleName+"."+f.Ext,
+		)
 	}
 }
 
@@ -601,7 +607,17 @@ func (s *Server) handleBookZip(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordDigest(tee, f.ID, size, copied)
 	s.recordBytesDigest(f.ID, buf.Bytes())
-	s.recordFilenameDigest(f.ID, zipName, innerName, f.File+"."+f.Ext+".zip", f.File+"."+f.Ext)
+	titleName := sanitizeFileName(f.Title)
+	s.recordFilenameDigest(f.ID,
+		zipName,
+		innerName,
+		f.File+"."+f.Ext+".zip",
+		f.File+"."+f.Ext,
+		f.Title+"."+f.Ext+".zip",
+		f.Title+"."+f.Ext,
+		titleName+"."+f.Ext+".zip",
+		titleName+"."+f.Ext,
+	)
 
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", formatDisposition("attachment", zipName))
