@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/vestigiumincaligne/polka/internal/auth"
 	"github.com/vestigiumincaligne/polka/internal/config"
@@ -205,6 +206,7 @@ func TestWebImportInpx(t *testing.T) {
 			}
 			break
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if deadline == 0 {
 		t.Fatal("import did not finish")
@@ -220,18 +222,20 @@ func TestWebImportInpx(t *testing.T) {
 }
 
 func TestWebImportInpxFromPath(t *testing.T) {
-	ts, client, _ := newManageServer(t)
+	ts, client, _, dir := newManageServerDir(t)
+	libDir := filepath.Join(dir, "lib")
 
-	// Write a tiny inpx to a real file on disk (simulating a mounted /
-	// NFS collection the admin points at instead of uploading).
 	var zbuf bytes.Buffer
 	zw := zip.NewWriter(&zbuf)
 	w, _ := zw.Create("books.inp")
 	w.Write([]byte("Лесков,Николай,\x04prose_classic\x04Левша\x04\x04\x04lefty\x04400\x041\x040\x04fb2\x042024-01-01\x04ru\x045\x04\x041881\x04src\r\n"))
 	zw.Close()
 
-	dir := t.TempDir()
-	inpxPath := filepath.Join(dir, "collection.inpx")
+	outsidePath := filepath.Join(t.TempDir(), "outside.inpx")
+	if err := os.WriteFile(outsidePath, zbuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inpxPath := filepath.Join(libDir, "collection.inpx")
 	if err := os.WriteFile(inpxPath, zbuf.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +260,10 @@ func TestWebImportInpxFromPath(t *testing.T) {
 	if code := post(map[string]string{}); code != http.StatusBadRequest {
 		t.Fatalf("empty import -> %d", code)
 	}
-	if code := post(map[string]string{"path": filepath.Join(dir, "nope.inpx")}); code != http.StatusBadRequest {
+	if code := post(map[string]string{"path": outsidePath}); code != http.StatusBadRequest {
+		t.Fatalf("outside library-dir path must be rejected -> %d", code)
+	}
+	if code := post(map[string]string{"path": filepath.Join(libDir, "nope.inpx")}); code != http.StatusBadRequest {
 		t.Fatalf("bad path -> %d", code)
 	}
 	if code := post(map[string]string{"path": inpxPath}); code != http.StatusOK {
@@ -277,6 +284,7 @@ func TestWebImportInpxFromPath(t *testing.T) {
 		if deadline == 1 {
 			t.Fatal("path import did not finish")
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	if _, err := os.Stat(inpxPath); err != nil {

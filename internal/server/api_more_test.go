@@ -71,8 +71,8 @@ func TestCatalogAndSeriesEndpoints(t *testing.T) {
 	if code(t, c, "GET", f.ts.URL+"/main/getBooks/getExternalEnrichment?bookId="+id+"&title=Война+и+мир", "") != http.StatusOK {
 		t.Error("enrichment with sources off must still answer")
 	}
-	if code(t, c, "GET", f.ts.URL+"/main/getBooks/getExternalEnrichment?bookId="+id, "") != http.StatusBadRequest {
-		t.Error("enrichment without title -> 400")
+	if code(t, c, "GET", f.ts.URL+"/main/getBooks/getExternalEnrichment?bookId=bad", "") != http.StatusBadRequest {
+		t.Error("enrichment with invalid bookId -> 400")
 	}
 
 	// Reader images come straight out of the FB2.

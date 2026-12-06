@@ -1,7 +1,6 @@
 import { t } from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import BookCard from "./BookCard";
-import "./Shelf.css";
 
 const Shelf = ({ title, subtitle, books = [], emptyHint, onSeeAll }) => {
   const trackRef = useRef(null);

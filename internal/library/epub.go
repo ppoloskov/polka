@@ -5,16 +5,43 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net/url"
 	"path"
 	"strings"
 )
 
 // EPUBMeta holds metadata from the EPUB OPF manifest.
 type EPUBMeta struct {
-	Title    string
-	Authors  []string // full names as written in dc:creator
-	Language string
-	Subjects []string
+	Title       string
+	Authors     []string // full names as written in dc:creator
+	Language    string
+	Subjects    []string
+	Description string
+	Publisher   string
+	Date        string
+}
+
+// ParseEPUBMeta reads metadata from an opened EPUB archive.
+func ParseEPUBMeta(r io.ReaderAt, size int64) (*EPUBMeta, error) {
+	zr, err := zip.NewReader(r, size)
+	if err != nil {
+		return nil, fmt.Errorf("open epub: %w", err)
+	}
+	opfPath, err := epubRootFile(zr)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range zr.File {
+		if strings.EqualFold(f.Name, opfPath) {
+			rc, err := f.Open()
+			if err != nil {
+				return nil, err
+			}
+			defer rc.Close()
+			return parseOPF(rc)
+		}
+	}
+	return nil, fmt.Errorf("epub: %s not found", opfPath)
 }
 
 // ParseEPUBFile reads the metadata of an EPUB file on disk.
@@ -73,10 +100,13 @@ func epubRootFile(zr *zip.Reader) (string, error) {
 func parseOPF(r io.Reader) (*EPUBMeta, error) {
 	var opf struct {
 		Metadata struct {
-			Titles    []string `xml:"title"`
-			Creators  []string `xml:"creator"`
-			Languages []string `xml:"language"`
-			Subjects  []string `xml:"subject"`
+			Titles       []string `xml:"title"`
+			Creators     []string `xml:"creator"`
+			Languages    []string `xml:"language"`
+			Subjects     []string `xml:"subject"`
+			Descriptions []string `xml:"description"`
+			Publishers   []string `xml:"publisher"`
+			Dates        []string `xml:"date"`
 		} `xml:"metadata"`
 	}
 	dec := xml.NewDecoder(r)
@@ -101,6 +131,15 @@ func parseOPF(r io.Reader) (*EPUBMeta, error) {
 		if s = strings.TrimSpace(s); s != "" {
 			meta.Subjects = append(meta.Subjects, s)
 		}
+	}
+	if len(opf.Metadata.Descriptions) > 0 {
+		meta.Description = strings.TrimSpace(opf.Metadata.Descriptions[0])
+	}
+	if len(opf.Metadata.Publishers) > 0 {
+		meta.Publisher = strings.TrimSpace(opf.Metadata.Publishers[0])
+	}
+	if len(opf.Metadata.Dates) > 0 {
+		meta.Date = strings.TrimSpace(opf.Metadata.Dates[0])
 	}
 	return meta, nil
 }
@@ -137,7 +176,7 @@ func EPUBCover(r io.ReaderAt, size int64) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	err = xml.NewDecoder(rc).Decode(&opf)
+	err = xml.NewDecoder(io.LimitReader(rc, maxBinaryBytes)).Decode(&opf)
 	rc.Close()
 	if err != nil {
 		return nil, "", fmt.Errorf("parse opf: %w", err)
@@ -166,16 +205,19 @@ func EPUBCover(r io.ReaderAt, size int64) ([]byte, string, error) {
 		}
 	}
 	if href == "" {
-		return nil, "", fmt.Errorf("epub: no cover")
+		return nil, "", fmt.Errorf("%w: epub: no cover", ErrNoFile)
+	}
+	if u, err := url.PathUnescape(href); err == nil {
+		href = u
 	}
 
-	coverPath := path.Join(path.Dir(opfPath), href)
+	coverPath := path.Clean(path.Join(path.Dir(opfPath), href))
 	rc, err = openZipFile(zr, coverPath)
 	if err != nil {
 		return nil, "", err
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(rc)
+	data, err := boundedReadAll(rc, maxBinaryBytes)
 	if err != nil {
 		return nil, "", err
 	}
@@ -183,12 +225,13 @@ func EPUBCover(r io.ReaderAt, size int64) ([]byte, string, error) {
 }
 
 func openZipFile(zr *zip.Reader, name string) (io.ReadCloser, error) {
+	clean := strings.TrimPrefix(path.Clean(name), "./")
 	for _, f := range zr.File {
-		if strings.EqualFold(f.Name, name) || strings.EqualFold(f.Name, strings.TrimPrefix(name, "./")) {
+		if strings.EqualFold(f.Name, name) || strings.EqualFold(f.Name, clean) || strings.EqualFold(f.Name, strings.TrimPrefix(name, "./")) {
 			return f.Open()
 		}
 	}
-	return nil, fmt.Errorf("epub: %s not found", name)
+	return nil, fmt.Errorf("%w: epub: %s not found", ErrNoFile, name)
 }
 
 // subjectGenres maps common English subject keywords (Gutenberg, LCSH,

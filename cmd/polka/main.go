@@ -94,6 +94,7 @@ func runServe(log *slog.Logger, args []string) error {
 	}
 
 	lib := library.New(cfg.LibraryDir)
+	defer lib.Close()
 	switch {
 	case lib == nil:
 		log.Warn("library-dir is not set: reading, covers and downloads are disabled",
@@ -116,17 +117,21 @@ func runServe(log *slog.Logger, args []string) error {
 	}
 	defer users.Close()
 
-	// First run: create an administrator with a random password.
+	// First run: create an administrator with a random password unless local
+	// login is disabled and external admin groups are configured.
 	ctx := context.Background()
-	if n, err := users.UsersCount(ctx); err != nil {
-		return err
-	} else if n == 0 {
-		password := auth.RandomPassword()
-		if _, err := users.CreateUser(ctx, "admin", password, "Администратор", auth.RoleAdmin); err != nil {
+	skipBootstrapAdmin := cfg.OIDC.DisableLocalLogin && (len(cfg.OIDC.AdminGroups) > 0 || len(cfg.ProxyAuth.AdminGroups) > 0)
+	if !skipBootstrapAdmin {
+		if n, err := users.UsersCount(ctx); err != nil {
 			return err
+		} else if n == 0 {
+			password := auth.RandomPassword()
+			if _, err := users.CreateUser(ctx, "admin", password, "Администратор", auth.RoleAdmin); err != nil {
+				return err
+			}
+			log.Warn("created initial administrator — save this password, it is shown only once",
+				"login", "admin", "password", password)
 		}
-		log.Warn("created initial administrator — save this password, it is shown only once",
-			"login", "admin", "password", password)
 	}
 
 	srv := server.New(cfg, log, st, lib, users, nil, webFS)
@@ -222,22 +227,7 @@ func runImport(log *slog.Logger, args []string) error {
 	ctx := context.Background()
 	var stats store.ImportStats
 	if replace {
-		ids, maxID, err := st.StableBookIDs(ctx)
-		if err != nil {
-			return fmt.Errorf("snapshot catalog identities: %w", err)
-		}
-		filename := filepath.Base(inpxPath)
-		oldFilename := st.GetMeta(ctx, "inpx_filename", "")
-		if oldFilename != "" && oldFilename != filename {
-			ids = map[string]int64{}
-		}
-		if err := st.Clear(ctx); err != nil {
-			return err
-		}
-		if err := st.ClearCatalogSource(ctx); err != nil {
-			return err
-		}
-		stats, err = importer.ImportInpxPreservingIDsFrom(ctx, log, st, inpxPath, filename, nil, ids, maxID)
+		stats, err = importer.ReplaceInpx(ctx, log, st, inpxPath, filepath.Base(inpxPath), nil)
 	} else {
 		stats, err = importer.ImportInpx(ctx, log, st, inpxPath, nil)
 	}

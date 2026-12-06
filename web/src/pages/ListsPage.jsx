@@ -1,187 +1,106 @@
 import { t } from "../i18n";
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import BookCard from "../components/BookCard";
-import {
-  createList,
-  deleteList,
-  fetchListBooks,
-  fetchLists,
-  removeFromList,
-  renameList,
-} from "../api/lists";
-import "./ListsPage.css";
+import { createList, deleteList, fetchListBooks, fetchLists, removeFromList, renameList } from "../api/lists";
 
 const ListsPage = () => {
-  const [lists, setLists] = useState(null);
-  const [activeId, setActiveId] = useState(null);
-  const [books, setBooks] = useState([]);
-  const [hasMore, setHasMore] = useState(false);
-  const [nextOffset, setNextOffset] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const qc = useQueryClient();
+  const [selectedId, setSelectedId] = useState(null);
   const [newName, setNewName] = useState("");
 
-  const reloadLists = useCallback(
-    (keepActive = true) =>
-      fetchLists().then((res) => {
-        const ls = res.lists ?? [];
-        setLists(ls);
-        if (!keepActive || !ls.some((l) => l.id === activeId)) {
-          setActiveId(ls[0]?.id ?? null);
-        }
-        return ls;
-      }),
-    [activeId]
-  );
+  const listsQuery = useQuery({ queryKey: ["lists"], queryFn: ({ signal }) => fetchLists({ signal }) });
+  const lists = listsQuery.data?.lists ?? [];
+  const activeId = lists.some((l) => l.id === selectedId) ? selectedId : (lists[0]?.id ?? null);
+  const active = lists.find((l) => l.id === activeId);
 
-  useEffect(() => {
-    reloadLists(false).catch(() => setLists([]));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const booksQuery = useInfiniteQuery({
+    queryKey: ["listBooks", activeId],
+    enabled: Boolean(activeId),
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) => fetchListBooks(activeId, { offset: pageParam, signal }),
+    getNextPageParam: (last) => (last?.hasMore ? Number(last.nextOffset ?? 0) : undefined),
+  });
+  const books = booksQuery.data?.pages.flatMap((p) => p?.titlesList ?? []) ?? [];
 
-  useEffect(() => {
-    if (!activeId) {
-      setBooks([]);
-      return undefined;
-    }
-    let cancelled = false;
-    setLoading(true);
-    fetchListBooks(activeId)
-      .then((res) => {
-        if (cancelled) return;
-        setBooks(res.titlesList ?? []);
-        setHasMore(Boolean(res.hasMore));
-        setNextOffset(Number(res.nextOffset ?? 0));
-      })
-      .catch(() => !cancelled && setBooks([]))
-      .finally(() => !cancelled && setLoading(false));
-    return () => {
-      cancelled = true;
-    };
-  }, [activeId]);
-
-  const loadMore = () => {
-    fetchListBooks(activeId, { offset: nextOffset }).then((res) => {
-      setBooks((prev) => [...prev, ...(res.titlesList ?? [])]);
-      setHasMore(Boolean(res.hasMore));
-      setNextOffset(Number(res.nextOffset ?? nextOffset));
-    });
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: ["lists"] });
+    qc.invalidateQueries({ queryKey: ["listBooks", activeId] });
   };
 
-  const active = lists?.find((l) => l.id === activeId);
+  const createMut = useMutation({
+    mutationFn: (name) => createList(name),
+    onSuccess: (res) => { setNewName(""); setSelectedId(res.list.id); invalidate(); },
+    onError: (err) => alert(err.status === 409 ? t("lists.nameTaken") : t("lists.createFail")),
+  });
+  const renameMut = useMutation({
+    mutationFn: (name) => renameList(activeId, name),
+    onSuccess: invalidate,
+    onError: (err) => alert(err.status === 409 ? t("lists.nameTaken") : t("lists.renameFail")),
+  });
+  const deleteMut = useMutation({
+    mutationFn: () => deleteList(activeId),
+    onSuccess: () => { setSelectedId(null); invalidate(); },
+    onError: () => alert(t("lists.deleteFail")),
+  });
+  const removeBookMut = useMutation({
+    mutationFn: (bookId) => removeFromList(activeId, bookId),
+    onSuccess: invalidate,
+  });
 
   const submitNew = (e) => {
     e.preventDefault();
     const name = newName.trim();
-    if (!name) return;
-    createList(name)
-      .then((res) => {
-        setNewName("");
-        reloadLists().then(() => setActiveId(res.list.id));
-      })
-      .catch((err) => alert(err.status === 409 ? t("lists.nameTaken") : t("lists.createFail")));
-  };
-
-  const rename = () => {
-    const name = prompt(t("lists.renamePrompt"), active?.name);
-    if (!name || name === active?.name) return;
-    renameList(activeId, name)
-      .then(() => reloadLists())
-      .catch((err) => alert(err.status === 409 ? t("lists.nameTaken") : t("lists.renameFail")));
-  };
-
-  const remove = () => {
-    if (!confirm(t("lists.deleteConfirm", { name: active?.name }))) return;
-    deleteList(activeId)
-      .then(() => reloadLists(false))
-      .catch(() => alert(t("lists.deleteFail")));
-  };
-
-  const removeBook = (bookId) => {
-    removeFromList(activeId, bookId).then(() => {
-      setBooks((prev) => prev.filter((b) => b.BookID !== bookId));
-      reloadLists();
-    });
+    if (name && !createMut.isPending) createMut.mutate(name);
   };
 
   return (
-    <div className="container lists-page">
-      <header className="lists-page__header">
-        <h1>{t("lists.title")}</h1>
-      </header>
+    <div className="container my-6">
+      <h1 className="text-2xl font-bold mb-4">{t("lists.title")}</h1>
+      {listsQuery.isLoading && <div>{t("loading")}</div>}
 
-      {lists === null && <div className="lists-page__hint">{t("loading")}</div>}
-
-      {lists !== null && (
+      {!listsQuery.isLoading && (
         <>
-          <div className="lists-page__tabs">
+          <div className="flex flex-wrap items-center gap-2 mb-5">
             {lists.map((l) => (
               <button
                 key={l.id}
                 type="button"
-                className={`lists-page__tab ${l.id === activeId ? "is-active" : ""}`}
-                onClick={() => setActiveId(l.id)}
+                className={`btn ${l.id === activeId ? "btn-primary" : "btn-ghost"}`}
+                onClick={() => setSelectedId(l.id)}
               >
-                {l.name}
-                <span className="lists-page__tab-count">{l.books}</span>
+                {l.name} <span className="opacity-70">{l.books}</span>
               </button>
             ))}
-            <form className="lists-page__new" onSubmit={submitNew}>
-              <input
-                type="text"
-                placeholder={t("lists.new")}
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-              />
-              <button type="submit" className="btn btn-primary" disabled={!newName.trim()}>
-                {t("lists.create")}
-              </button>
+            <form className="flex gap-2 ml-auto" onSubmit={submitNew}>
+              <input className="px-3 py-1.5 rounded-full border border-[var(--border)] bg-[var(--bg-card)] text-sm" type="text" placeholder={t("lists.new")} value={newName} onChange={(e) => setNewName(e.target.value)} />
+              <button type="submit" className="btn btn-primary" disabled={!newName.trim() || createMut.isPending}>{t("lists.create")}</button>
             </form>
           </div>
 
-          {active && (
-            <div className="lists-page__actions">
-              {!active.builtin && (
-                <>
-                  <button type="button" className="btn btn-link" onClick={rename}>
-                    {t("lists.rename")}
-                  </button>
-                  <button type="button" className="btn btn-link lists-page__danger" onClick={remove}>
-                    {t("lists.delete")}
-                  </button>
-                </>
-              )}
+          {active && !active.builtin && (
+            <div className="flex gap-4 mb-4 text-sm">
+              <button type="button" className="btn btn-link" onClick={() => { const n = prompt(t("lists.renamePrompt"), active.name); if (n && n !== active.name) renameMut.mutate(n); }}>{t("lists.rename")}</button>
+              <button type="button" className="btn btn-link text-[var(--danger)]" onClick={() => confirm(t("lists.deleteConfirm", { name: active.name })) && deleteMut.mutate()}>{t("lists.delete")}</button>
             </div>
           )}
 
-          {loading && <div className="lists-page__hint">{t("loading")}</div>}
+          {booksQuery.isLoading && <div>{t("loading")}</div>}
+          {!booksQuery.isLoading && active && books.length === 0 && <div className="text-[var(--fg-muted)]">{t("lists.empty")}</div>}
 
-          {!loading && active && books.length === 0 && (
-            <div className="lists-page__hint">
-              {t("lists.empty")}
-            </div>
-          )}
-
-          {!loading && books.length > 0 && (
+          {!booksQuery.isLoading && books.length > 0 && (
             <>
-              <div className="lists-page__grid">
+              <div className="booklist-page__grid">
                 {books.map((b) => (
-                  <div className="lists-page__cell" key={b.BookID}>
+                  <div className="flex flex-col gap-1" key={b.BookID}>
                     <BookCard book={b} />
-                    <button
-                      type="button"
-                      className="btn btn-link lists-page__remove"
-                      onClick={() => removeBook(b.BookID)}
-                    >
-                      {t("lists.remove")}
-                    </button>
+                    <button type="button" className="btn btn-link text-xs self-start" onClick={() => removeBookMut.mutate(b.BookID)}>{t("lists.remove")}</button>
                   </div>
                 ))}
               </div>
-              {hasMore && (
-                <div className="lists-page__more">
-                  <button type="button" className="btn btn-primary" onClick={loadMore}>
-                    {t("lists.more")}
-                  </button>
+              {booksQuery.hasNextPage && (
+                <div className="mt-6 text-center">
+                  <button type="button" className="btn btn-primary" disabled={booksQuery.isFetchingNextPage} onClick={() => booksQuery.fetchNextPage()}>{t("lists.more")}</button>
                 </div>
               )}
             </>

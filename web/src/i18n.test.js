@@ -60,4 +60,27 @@ describe("t()", () => {
     expect(t("home.titleCount", { n: 1 })).toMatch(/^1 book\b/);
     expect(t("home.titleCount", { n: 2 })).toMatch(/^2 books\b/);
   });
+  it("defines every static t() key used in web/src in both ru and en", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const walk = (dir) =>
+      fs.readdirSync(dir, { withFileTypes: true }).flatMap((d) => {
+        const p = path.join(dir, d.name);
+        if (d.isDirectory()) return walk(p);
+        if (!/\.(js|jsx)$/.test(d.name) || /\.test\./.test(d.name) || d.name === "i18n.js") return [];
+        return [p];
+      });
+    const keys = new Set();
+    const re = /\bt\(\s*["']([a-zA-Z0-9_.-]+)["']/g;
+    for (const file of walk(path.resolve("src"))) {
+      const src = fs.readFileSync(file, "utf8");
+      for (const m of src.matchAll(re)) keys.add(m[1]);
+    }
+    const ruT = (await load({ stored: "ru" })).t;
+    const enT = (await load({ stored: "en" })).t;
+    const missingRu = [...keys].filter((k) => ruT(k) === k);
+    const missingEn = [...keys].filter((k) => enT(k) === k);
+    expect(missingRu).toEqual([]);
+    expect(missingEn).toEqual([]);
+  });
 });

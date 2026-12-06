@@ -1,62 +1,53 @@
-import { getLang } from "../i18n";
-import api from "./api";
+import { getJson, postJson } from "./api";
+import { safeStorage } from "../utils/safeStorage";
 
-export const fetchReadMeta = (bookId) => api.getJson(`api/v1/read/${bookId}`);
+export const fetchReadMeta = (bookId, { signal } = {}) =>
+  getJson(`api/v1/read/${bookId}`, { signal });
 
-export const fetchChapter = (bookId, n) => api.getJson(`api/v1/read/${bookId}/chapter/${n}`);
+export const fetchChapter = (bookId, n, { signal } = {}) =>
+  getJson(`api/v1/read/${bookId}/chapter/${n}`, { signal });
 
-export const fetchProgress = (bookId) => api.getJson(`api/v1/read/${bookId}/progress`);
+export const fetchProgress = (bookId, { signal } = {}) =>
+  getJson(`api/v1/read/${bookId}/progress`, { signal });
 
 export const saveProgress = (bookId, chapter, position, progress, locator = "") =>
-  fetch(api.buildUrl(`api/v1/read/${bookId}/progress`), {
-    method: "POST",
-    credentials: "include",
-    headers: { "Content-Type": "application/json", "X-Polka-Lang": getLang() },
-    body: JSON.stringify({ chapter, position, progress, locator }),
+  postJson(`api/v1/read/${bookId}/progress`, {
+    chapter,
+    position,
+    progress,
+    locator,
   }).catch(() => {});
 
 // Fallback when the server does not store the position (public mode, no login).
 export const localProgress = {
   get(bookId) {
     try {
-      return JSON.parse(localStorage.getItem(`polka-read-${bookId}`));
+      const raw = safeStorage.getItem(`polka-read-${bookId}`);
+      return raw ? JSON.parse(raw) : null;
     } catch {
       return null;
     }
   },
   set(bookId, chapter, position) {
-    try {
-      localStorage.setItem(`polka-read-${bookId}`, JSON.stringify({ chapter, position }));
-    } catch {
-      /* quota exceeded — no big deal */
-    }
+    safeStorage.setItem(
+      `polka-read-${bookId}`,
+      JSON.stringify({ chapter, position })
+    );
   },
 };
 
 // Per-user reader preferences on the server (401 in public mode is fine —
 // the caller falls back to localStorage).
-export const fetchReaderPrefs = () => api.getJson("api/v1/me/reader-prefs");
+export const fetchReaderPrefs = ({ signal } = {}) =>
+  getJson("api/v1/me/reader-prefs", { signal });
 
 export const saveReaderPrefs = (prefs) =>
-  fetch(api.buildUrl("api/v1/me/reader-prefs"), {
-    method: "POST",
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(prefs),
-  });
+  postJson("api/v1/me/reader-prefs", prefs);
 
 // FB2 saves carry a revision and file identity. Conflicts must reach the UI.
-export const saveFB2Progress = async (bookId, position, revision, digest) => {
-  const response = await fetch(api.buildUrl(`api/v1/read/${bookId}/progress`), {
-    method: "POST",
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...position, revision, digest }),
+export const saveFB2Progress = (bookId, position, revision, digest) =>
+  postJson(`api/v1/read/${bookId}/progress`, {
+    ...position,
+    revision,
+    digest,
   });
-  if (!response.ok) {
-    const error = new Error(await response.text());
-    error.status = response.status;
-    throw error;
-  }
-  return response.json();
-};

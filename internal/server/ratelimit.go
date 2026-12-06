@@ -3,22 +3,23 @@ package server
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/vestigiumincaligne/polka/internal/config"
 )
 
-// rateLimiter is a small fixed-window per-key limiter used to throttle
-// abuse-prone endpoints (login guessing, demo guest creation). It is
-// intentionally simple: a map of key -> hits in the current window,
-// swept lazily. Good enough to blunt automated abuse without a
-// dependency or a background goroutine.
+const rateLimiterMaxKeys = 10_000
+
+// rateLimiter is a bounded, auto-expiring per-key fixed-window limiter.
 type rateLimiter struct {
 	mu     sync.Mutex
 	limit  int
 	window time.Duration
-	hits   map[string]*rlEntry
-	last   time.Time // last sweep
+	hits   *expirable.LRU[string, *rlEntry]
 }
 
 type rlEntry struct {
@@ -27,28 +28,20 @@ type rlEntry struct {
 }
 
 func newRateLimiter(limit int, window time.Duration) *rateLimiter {
-	return &rateLimiter{limit: limit, window: window, hits: map[string]*rlEntry{}}
+	return &rateLimiter{
+		limit:  limit,
+		window: window,
+		hits:   expirable.NewLRU[string, *rlEntry](rateLimiterMaxKeys, nil, window),
+	}
 }
 
-// allow reports whether a request for key may proceed and records it.
 func (rl *rateLimiter) allow(key string) bool {
 	now := time.Now()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-
-	// Lazy sweep of expired buckets, at most once per window.
-	if now.Sub(rl.last) > rl.window {
-		for k, e := range rl.hits {
-			if now.After(e.reset) {
-				delete(rl.hits, k)
-			}
-		}
-		rl.last = now
-	}
-
-	e := rl.hits[key]
-	if e == nil || now.After(e.reset) {
-		rl.hits[key] = &rlEntry{count: 1, reset: now.Add(rl.window)}
+	e, ok := rl.hits.Get(key)
+	if !ok || now.After(e.reset) {
+		rl.hits.Add(key, &rlEntry{count: 1, reset: now.Add(rl.window)})
 		return true
 	}
 	if e.count >= rl.limit {
@@ -58,46 +51,62 @@ func (rl *rateLimiter) allow(key string) bool {
 	return true
 }
 
-// blocked reports whether the key has exhausted its window without
-// recording anything (for limiters that only count failures).
 func (rl *rateLimiter) blocked(key string) bool {
 	now := time.Now()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	e := rl.hits[key]
-	return e != nil && !now.After(e.reset) && e.count >= rl.limit
+	e, ok := rl.hits.Get(key)
+	return ok && !now.After(e.reset) && e.count >= rl.limit
 }
 
-// clientIP extracts the caller's address, trusting X-Forwarded-For only
-// for its last hop (the reverse proxy we sit behind appends the real
-// client). Falls back to RemoteAddr.
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
-			return ip
-		}
-	}
+// clientIP extracts the real client IP, honoring X-Forwarded-For ONLY when
+// r.RemoteAddr is inside cfg.TrustedProxies.
+func (s *Server) clientIP(r *http.Request) string {
+	return clientIPWithConfig(r, s.cfg)
+}
+
+func clientIPWithConfig(r *http.Request, cfg *config.Config) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if cfg != nil && cfg.IsTrustedProxy(r.RemoteAddr) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if addr, err := netip.ParseAddr(cand); err == nil {
+					if !cfg.IsTrustedProxy(addr.String()) {
+						return addr.String()
+					}
+				}
+			}
+			if first := strings.TrimSpace(parts[0]); first != "" {
+				if addr, err := netip.ParseAddr(first); err == nil {
+					return addr.String()
+				}
+			}
+		}
 	}
 	return host
 }
 
-// requestIsSecure reports whether the request reached us over TLS,
-// directly or via a TLS-terminating proxy.
-func requestIsSecure(r *http.Request) bool {
+func (s *Server) requestIsSecure(r *http.Request) bool {
+	return requestIsSecureWithConfig(r, s.cfg)
+}
+
+func requestIsSecureWithConfig(r *http.Request, cfg *config.Config) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	if cfg != nil && cfg.IsTrustedProxy(r.RemoteAddr) {
+		return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	}
+	return false
 }
 
 // securityHeaders adds defensive response headers to every request.
-// The CSP allows the embedded SPA (self scripts/styles, inline styles
-// from React) and remote book covers from enrichment sources over https.
-func securityHeaders(next http.Handler) http.Handler {
+func securityHeaders(cfg *config.Config, next http.Handler) http.Handler {
 	const csp = "default-src 'self'; " +
 		"script-src 'self'; " +
 		"style-src 'self' 'unsafe-inline'; " +
@@ -113,9 +122,18 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Content-Security-Policy", csp)
-		if requestIsSecure(r) {
+		if requestIsSecureWithConfig(r, cfg) {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// csrfProtection uses Go 1.25+ http.CrossOriginProtection to block cross-origin
+// browser POST/PUT/DELETE requests (including same-site sibling subdomains and
+// desktop-mode localhost CSRF), while allowing non-browser API clients (OPDS,
+// KOReader, desktop sync) that do not send browser Sec-Fetch-Site/Origin headers.
+func csrfProtection(next http.Handler) http.Handler {
+	cop := http.NewCrossOriginProtection()
+	return cop.Handler(next)
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"strconv"
 	"strings"
 
@@ -60,9 +61,13 @@ func (s *Server) handleReaderEmail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		email := strings.TrimSpace(req.Email)
-		if email != "" && !strings.Contains(email, "@") {
-			http.Error(w, "invalid email", http.StatusBadRequest)
-			return
+		if email != "" {
+			parsed, err := mail.ParseAddress(email)
+			if err != nil || parsed.Address == "" || strings.ContainsAny(parsed.Address, "\r\n") {
+				http.Error(w, "invalid email", http.StatusBadRequest)
+				return
+			}
+			email = parsed.Address
 		}
 		if err := s.users.SetSetting(r.Context(), fmt.Sprintf("reader_email:%d", u.ID), email); err != nil {
 			s.apiError(w, err)
@@ -99,6 +104,10 @@ func (s *Server) handleSendBook(w http.ResponseWriter, r *http.Request) {
 	f, err := s.st.BookFile(r.Context(), bookID)
 	if err != nil {
 		s.apiError(w, err)
+		return
+	}
+	if s.lib == nil {
+		http.Error(w, "library dir is not configured", http.StatusNotFound)
 		return
 	}
 	rc, size, err := s.lib.Open(f.Folder, f.File, f.Ext)

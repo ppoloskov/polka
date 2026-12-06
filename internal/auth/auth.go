@@ -22,7 +22,14 @@ const (
 	RoleUser  = "user"
 	RoleAdmin = "admin"
 
+	MinPasswordLen = 8
+
 	sessionTTL = 7 * 24 * time.Hour
+
+	argonMemory  uint32 = 64 * 1024
+	argonTime    uint32 = 1
+	argonThreads uint8  = 4
+	argonKeyLen  uint32 = 32
 )
 
 var (
@@ -30,7 +37,12 @@ var (
 	ErrNotFound           = errors.New("user not found")
 	ErrLoginTaken         = errors.New("login already exists")
 	ErrLastAdmin          = errors.New("cannot remove the last administrator")
+	ErrPasswordTooShort   = errors.New("password must be at least 8 characters")
 )
+
+// dummyPasswordHash is precomputed at init so failed/missing/disabled lookups
+// still pay the Argon2id cost and do not leak account state via timing.
+var dummyPasswordHash = hashPassword("polka-dummy-timing-guard")
 
 type User struct {
 	ID          int64
@@ -43,8 +55,34 @@ type User struct {
 
 func (u *User) IsAdmin() bool { return u.Role == RoleAdmin }
 
+type AppPassword struct {
+	ID         int64  `json:"id"`
+	UserID     int64  `json:"userId"`
+	Label      string `json:"label"`
+	CreatedAt  string `json:"createdAt"`
+	LastUsedAt string `json:"lastUsedAt,omitempty"`
+}
+
 type Service struct {
 	db *sql.DB
+}
+
+type dbtx interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func withTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 const schema = `
@@ -55,6 +93,7 @@ CREATE TABLE IF NOT EXISTS users (
 	display_name  TEXT NOT NULL DEFAULT '',
 	role          TEXT NOT NULL DEFAULT 'user',
 	disabled      INTEGER NOT NULL DEFAULT 0,
+	is_guest      INTEGER NOT NULL DEFAULT 0,
 	created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -64,11 +103,29 @@ CREATE TABLE IF NOT EXISTS sessions (
 	expires_at TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
+CREATE TABLE IF NOT EXISTS user_identities (
+	provider   TEXT NOT NULL,
+	subject    TEXT NOT NULL,
+	user_id    INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	email      TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL DEFAULT (datetime('now')),
+	PRIMARY KEY (provider, subject)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities (user_id);
+CREATE TABLE IF NOT EXISTS app_passwords (
+	id           INTEGER PRIMARY KEY,
+	user_id      INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	label        TEXT NOT NULL DEFAULT '',
+	secret_hash  TEXT NOT NULL,
+	created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+	last_used_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_app_passwords_user ON app_passwords (user_id);
 `
 
 func Open(path string) (*Service, error) {
 	db, err := sqlitedrv.Open(path, sqlitedrv.Options{
-		WAL: true, BusyTimeout: 10000, ForeignKeys: true,
+		WAL: true, BusyTimeout: 10000, ForeignKeys: true, SyncNormal: true,
 	})
 	if err != nil {
 		return nil, err
@@ -82,7 +139,70 @@ func Open(path string) (*Service, error) {
 		db.Close()
 		return nil, fmt.Errorf("auth migration: %w", err)
 	}
+	if err := migrateAuth(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("auth migration: %w", err)
+	}
 	return &Service{db: db}, nil
+}
+
+func migrateAuth(db *sql.DB) error {
+	return withTx(context.Background(), db, func(tx *sql.Tx) error {
+		rows, err := tx.Query(`PRAGMA table_info(users)`)
+		if err != nil {
+			return err
+		}
+		hasIsGuest := false
+		for rows.Next() {
+			var cid, notNull, primaryKey int
+			var name, kind string
+			var defaultValue sql.NullString
+			if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
+				rows.Close()
+				return err
+			}
+			if name == "is_guest" {
+				hasIsGuest = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		if !hasIsGuest {
+			if _, err := tx.Exec(`ALTER TABLE users ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE users SET is_guest = 1 WHERE login LIKE 'guest-%'`); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`
+			CREATE TABLE IF NOT EXISTS user_identities (
+				provider   TEXT NOT NULL,
+				subject    TEXT NOT NULL,
+				user_id    INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+				email      TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL DEFAULT (datetime('now')),
+				PRIMARY KEY (provider, subject)
+			) WITHOUT ROWID;
+			CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities (user_id);
+			CREATE TABLE IF NOT EXISTS app_passwords (
+				id           INTEGER PRIMARY KEY,
+				user_id      INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+				label        TEXT NOT NULL DEFAULT '',
+				secret_hash  TEXT NOT NULL,
+				created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+				last_used_at TEXT NOT NULL DEFAULT ''
+			);
+			CREATE INDEX IF NOT EXISTS idx_app_passwords_user ON app_passwords (user_id);
+		`); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *Service) Close() error { return s.db.Close() }
@@ -91,21 +211,39 @@ func (s *Service) Close() error { return s.db.Close() }
 
 func hashPassword(password string) string {
 	salt := randomBytes(16)
-	key := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
-	return fmt.Sprintf("argon2id$%s$%s", hex.EncodeToString(salt), hex.EncodeToString(key))
+	key := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	return fmt.Sprintf("argon2id$m=%d,t=%d,p=%d$%s$%s",
+		argonMemory, argonTime, argonThreads, hex.EncodeToString(salt), hex.EncodeToString(key))
 }
 
 func verifyPassword(password, stored string) bool {
 	parts := strings.Split(stored, "$")
-	if len(parts) != 3 || parts[0] != "argon2id" {
+	if parts[0] != "argon2id" {
 		return false
 	}
-	salt, err1 := hex.DecodeString(parts[1])
-	want, err2 := hex.DecodeString(parts[2])
-	if err1 != nil || err2 != nil {
+	mem, timeCost, threads := argonMemory, argonTime, argonThreads
+	var saltHex, keyHex string
+	switch len(parts) {
+	case 3:
+		saltHex, keyHex = parts[1], parts[2]
+	case 4:
+		if _, err := fmt.Sscanf(parts[1], "m=%d,t=%d,p=%d", &mem, &timeCost, &threads); err != nil {
+			return false
+		}
+		if fmt.Sprintf("m=%d,t=%d,p=%d", mem, timeCost, threads) != parts[1] ||
+			mem == 0 || timeCost == 0 || threads == 0 {
+			return false
+		}
+		saltHex, keyHex = parts[2], parts[3]
+	default:
 		return false
 	}
-	got := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
+	salt, err1 := hex.DecodeString(saltHex)
+	want, err2 := hex.DecodeString(keyHex)
+	if err1 != nil || err2 != nil || len(salt) == 0 || len(want) == 0 {
+		return false
+	}
+	got := argon2.IDKey([]byte(password), salt, timeCost, mem, threads, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
@@ -117,14 +255,31 @@ func randomBytes(n int) []byte {
 	return b
 }
 
+func randomToken(length int) string {
+	const alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	const maxByte = 256 - (256 % len(alphabet))
+	out := make([]byte, 0, length)
+	buf := make([]byte, length*2)
+	for len(out) < length {
+		if _, err := rand.Read(buf); err != nil {
+			panic(err)
+		}
+		for _, v := range buf {
+			if int(v) >= maxByte {
+				continue
+			}
+			out = append(out, alphabet[int(v)%len(alphabet)])
+			if len(out) == length {
+				break
+			}
+		}
+	}
+	return string(out)
+}
+
 // RandomPassword returns a random password for initial setup.
 func RandomPassword() string {
-	const alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-	b := randomBytes(14)
-	for i := range b {
-		b[i] = alphabet[int(b[i])%len(alphabet)]
-	}
-	return string(b)
+	return randomToken(14)
 }
 
 func tokenHash(token string) string {
@@ -151,7 +306,7 @@ func (s *Service) EnsureLogin(ctx context.Context, login, displayName, role stri
 	return s.CreateUser(ctx, login, RandomPassword(), displayName, role)
 }
 
-// Verify checks login/password without opening a session (HTTP Basic for OPDS).
+// Verify checks login/password without opening a session.
 func (s *Service) Verify(ctx context.Context, login, password string) (*User, error) {
 	var u User
 	var hash string
@@ -159,13 +314,38 @@ func (s *Service) Verify(ctx context.Context, login, password string) (*User, er
 		SELECT id, login, password_hash, display_name, role, disabled, created_at
 		FROM users WHERE login = ?`, strings.TrimSpace(login)).
 		Scan(&u.ID, &u.Login, &hash, &u.DisplayName, &u.Role, &u.Disabled, &u.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (u.Disabled || !verifyPassword(password, hash))) {
+	if errors.Is(err, sql.ErrNoRows) {
+		verifyPassword(password, dummyPasswordHash)
 		return nil, ErrInvalidCredentials
 	}
 	if err != nil {
 		return nil, err
 	}
+	targetHash := hash
+	if targetHash == "" || targetHash == "!" {
+		targetHash = dummyPasswordHash
+	}
+	ok := verifyPassword(password, targetHash)
+	if u.Disabled || hash == "" || hash == "!" || !ok {
+		return nil, ErrInvalidCredentials
+	}
 	return &u, nil
+}
+
+// CreateSessionForUser opens a new session for userID and returns the raw token.
+func (s *Service) CreateSessionForUser(ctx context.Context, userID int64) (string, error) {
+	return createSessionTx(ctx, s.db, userID, sessionTTL)
+}
+
+func createSessionTx(ctx context.Context, q dbtx, userID int64, ttl time.Duration) (string, error) {
+	token := hex.EncodeToString(randomBytes(32))
+	expires := time.Now().UTC().Add(ttl)
+	if _, err := q.ExecContext(ctx,
+		`INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)`,
+		tokenHash(token), userID, expires.Format(time.RFC3339)); err != nil {
+		return "", err
+	}
+	return token, nil
 }
 
 // Login verifies credentials and opens a session.
@@ -174,12 +354,8 @@ func (s *Service) Login(ctx context.Context, login, password string) (string, *U
 	if err != nil {
 		return "", nil, err
 	}
-
-	token := hex.EncodeToString(randomBytes(32))
-	expires := time.Now().UTC().Add(sessionTTL)
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)`,
-		tokenHash(token), u.ID, expires.Format(time.RFC3339)); err != nil {
+	token, err := s.CreateSessionForUser(ctx, u.ID)
+	if err != nil {
 		return "", nil, err
 	}
 	return token, u, nil
@@ -190,11 +366,11 @@ func (s *Service) Logout(ctx context.Context, token string) error {
 	return err
 }
 
-// GetByToken returns the session's user. A session past half of its
-// lifetime gets extended (sliding renewal).
-func (s *Service) GetByToken(ctx context.Context, token string) (*User, error) {
+// GetByTokenWithRenewal returns the session's user and whether sliding renewal
+// extended the session expiry.
+func (s *Service) GetByTokenWithRenewal(ctx context.Context, token string) (*User, bool, error) {
 	if token == "" {
-		return nil, ErrNotFound
+		return nil, false, ErrNotFound
 	}
 	var u User
 	var expiresStr string
@@ -204,24 +380,183 @@ func (s *Service) GetByToken(ctx context.Context, token string) (*User, error) {
 		WHERE s.token_hash = ?`, tokenHash(token)).
 		Scan(&u.ID, &u.Login, &u.DisplayName, &u.Role, &u.Disabled, &u.CreatedAt, &expiresStr)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	expires, err := time.Parse(time.RFC3339, expiresStr)
+	if err != nil || time.Now().UTC().After(expires) || u.Disabled {
+		if _, derr := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash(token)); derr != nil {
+			return nil, false, derr
+		}
+		return nil, false, ErrNotFound
+	}
+
+	if time.Until(expires) < sessionTTL/2 {
+		newExpires := time.Now().UTC().Add(sessionTTL)
+		if _, err := s.db.ExecContext(ctx, `UPDATE sessions SET expires_at = ? WHERE token_hash = ?`,
+			newExpires.Format(time.RFC3339), tokenHash(token)); err != nil {
+			return nil, false, err
+		}
+		return &u, true, nil
+	}
+	return &u, false, nil
+}
+
+// GetByToken returns the session's user. A session past half of its
+// lifetime gets extended (sliding renewal).
+func (s *Service) GetByToken(ctx context.Context, token string) (*User, error) {
+	u, _, err := s.GetByTokenWithRenewal(ctx, token)
+	return u, err
+}
+
+// CleanupExpiredSessions deletes sessions whose expiration timestamp is in the past.
+func (s *Service) CleanupExpiredSessions(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM sessions WHERE expires_at < ?`,
+		time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+// --- App passwords & HTTP Basic ---
+
+// CreateAppPassword generates a 24-character app password for userID and stores
+// its Argon2id hash. The plaintext secret is returned once.
+func (s *Service) CreateAppPassword(ctx context.Context, userID int64, label string) (*AppPassword, string, error) {
+	if _, err := s.GetByID(ctx, userID); err != nil {
+		return nil, "", err
+	}
+	secret := randomToken(24)
+	hash := hashPassword(secret)
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO app_passwords (user_id, label, secret_hash) VALUES (?, ?, ?)`,
+		userID, strings.TrimSpace(label), hash)
+	if err != nil {
+		return nil, "", err
+	}
+	id, _ := res.LastInsertId()
+	var ap AppPassword
+	err = s.db.QueryRowContext(ctx, `
+		SELECT id, user_id, label, created_at, last_used_at
+		FROM app_passwords WHERE id = ?`, id).
+		Scan(&ap.ID, &ap.UserID, &ap.Label, &ap.CreatedAt, &ap.LastUsedAt)
+	if err != nil {
+		return nil, "", err
+	}
+	return &ap, secret, nil
+}
+
+// ListAppPasswords lists all app passwords for userID without their secret hashes.
+func (s *Service) ListAppPasswords(ctx context.Context, userID int64) ([]AppPassword, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, user_id, label, created_at, last_used_at
+		FROM app_passwords WHERE user_id = ?
+		ORDER BY created_at DESC, id DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AppPassword
+	for rows.Next() {
+		var ap AppPassword
+		if err := rows.Scan(&ap.ID, &ap.UserID, &ap.Label, &ap.CreatedAt, &ap.LastUsedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ap)
+	}
+	return out, rows.Err()
+}
+
+// DeleteAppPassword removes an app password owned by userID.
+func (s *Service) DeleteAppPassword(ctx context.Context, userID, id int64) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM app_passwords WHERE id = ? AND user_id = ?`, id, userID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// VerifyBasic checks HTTP Basic credentials against the user's password or any
+// of their app passwords. Always runs Argon2id on failure to mitigate timing attacks.
+func (s *Service) VerifyBasic(ctx context.Context, login, secret string) (*User, error) {
+	var u User
+	var hash string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, login, password_hash, display_name, role, disabled, created_at
+		FROM users WHERE login = ?`, strings.TrimSpace(login)).
+		Scan(&u.ID, &u.Login, &hash, &u.DisplayName, &u.Role, &u.Disabled, &u.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		verifyPassword(secret, dummyPasswordHash)
+		return nil, ErrInvalidCredentials
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	expires, err := time.Parse(time.RFC3339, expiresStr)
-	if err != nil || time.Now().UTC().After(expires) || u.Disabled {
-		s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash(token))
-		return nil, ErrNotFound
+	ranArgon := false
+	if hash != "" && hash != "!" {
+		ranArgon = true
+		ok := verifyPassword(secret, hash)
+		if u.Disabled {
+			return nil, ErrInvalidCredentials
+		}
+		if ok {
+			return &u, nil
+		}
+	}
+	if u.Disabled {
+		verifyPassword(secret, dummyPasswordHash)
+		return nil, ErrInvalidCredentials
 	}
 
-	if time.Until(expires) < sessionTTL/2 {
-		newExpires := time.Now().UTC().Add(sessionTTL)
-		s.db.ExecContext(ctx, `UPDATE sessions SET expires_at = ? WHERE token_hash = ?`,
-			newExpires.Format(time.RFC3339), tokenHash(token))
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, secret_hash FROM app_passwords WHERE user_id = ? ORDER BY id`, u.ID)
+	if err != nil {
+		return nil, err
 	}
-	return &u, nil
+	type apRow struct {
+		id   int64
+		hash string
+	}
+	var aps []apRow
+	for rows.Next() {
+		var r apRow
+		if err := rows.Scan(&r.id, &r.hash); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		aps = append(aps, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	for _, ap := range aps {
+		ranArgon = true
+		if verifyPassword(secret, ap.hash) {
+			if _, err := s.db.ExecContext(ctx,
+				`UPDATE app_passwords SET last_used_at = datetime('now') WHERE id = ?`, ap.id); err != nil {
+				return nil, err
+			}
+			return &u, nil
+		}
+	}
+	if !ranArgon {
+		verifyPassword(secret, dummyPasswordHash)
+	}
+	return nil, ErrInvalidCredentials
 }
 
 // --- User management ---
@@ -232,9 +567,9 @@ func (s *Service) UsersCount(ctx context.Context) (int, error) {
 	return n, err
 }
 
-func (s *Service) adminsBeside(ctx context.Context, excludeID int64) (int, error) {
+func adminsBesideTx(ctx context.Context, q dbtx, excludeID int64) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		`SELECT count(*) FROM users WHERE role = ? AND disabled = 0 AND id != ?`,
 		RoleAdmin, excludeID).Scan(&n)
 	return n, err
@@ -264,6 +599,9 @@ func (s *Service) CreateUser(ctx context.Context, login, password, displayName, 
 	if login == "" || password == "" {
 		return nil, errors.New("login and password are required")
 	}
+	if len(password) < MinPasswordLen {
+		return nil, ErrPasswordTooShort
+	}
 	if role != RoleAdmin {
 		role = RoleUser
 	}
@@ -280,84 +618,102 @@ func (s *Service) CreateUser(ctx context.Context, login, password, displayName, 
 	return s.GetByID(ctx, id)
 }
 
-func (s *Service) GetByID(ctx context.Context, id int64) (*User, error) {
+func getByIDTx(ctx context.Context, q dbtx, id int64) (*User, error) {
 	var u User
-	err := s.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT id, login, display_name, role, disabled, created_at FROM users WHERE id = ?`, id).
 		Scan(&u.ID, &u.Login, &u.DisplayName, &u.Role, &u.Disabled, &u.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return &u, err
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (s *Service) GetByID(ctx context.Context, id int64) (*User, error) {
+	return getByIDTx(ctx, s.db, id)
 }
 
 // UpdateUser changes the provided fields (nil — leave as is). Demoting
 // or disabling the last administrator is forbidden.
 func (s *Service) UpdateUser(ctx context.Context, id int64, password, displayName, role *string, disabled *bool) error {
-	u, err := s.GetByID(ctx, id)
-	if err != nil {
-		return err
+	if password != nil && *password != "" && len(*password) < MinPasswordLen {
+		return ErrPasswordTooShort
 	}
+	return withTx(ctx, s.db, func(tx *sql.Tx) error {
+		u, err := getByIDTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
 
-	demoting := role != nil && *role != RoleAdmin && u.Role == RoleAdmin
-	disabling := disabled != nil && *disabled && !u.Disabled
-	if u.Role == RoleAdmin && (demoting || disabling) {
-		if n, err := s.adminsBeside(ctx, id); err != nil {
-			return err
-		} else if n == 0 {
-			return ErrLastAdmin
+		demoting := role != nil && *role != RoleAdmin && u.Role == RoleAdmin
+		disabling := disabled != nil && *disabled && !u.Disabled
+		if u.Role == RoleAdmin && (demoting || disabling) {
+			if n, err := adminsBesideTx(ctx, tx, id); err != nil {
+				return err
+			} else if n == 0 {
+				return ErrLastAdmin
+			}
 		}
-	}
 
-	if password != nil && *password != "" {
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE users SET password_hash = ? WHERE id = ?`, hashPassword(*password), id); err != nil {
-			return err
+		if password != nil && *password != "" {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE users SET password_hash = ? WHERE id = ?`, hashPassword(*password), id); err != nil {
+				return err
+			}
+			// A password change resets the user's other sessions.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+				return err
+			}
 		}
-		// A password change resets the user's other sessions.
-		s.db.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id)
-	}
-	if displayName != nil {
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE users SET display_name = ? WHERE id = ?`, strings.TrimSpace(*displayName), id); err != nil {
-			return err
+		if displayName != nil {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE users SET display_name = ? WHERE id = ?`, strings.TrimSpace(*displayName), id); err != nil {
+				return err
+			}
 		}
-	}
-	if role != nil {
-		r := RoleUser
-		if *role == RoleAdmin {
-			r = RoleAdmin
+		if role != nil {
+			r := RoleUser
+			if *role == RoleAdmin {
+				r = RoleAdmin
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE users SET role = ? WHERE id = ?`, r, id); err != nil {
+				return err
+			}
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE users SET role = ? WHERE id = ?`, r, id); err != nil {
-			return err
+		if disabled != nil {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE users SET disabled = ? WHERE id = ?`, boolToInt(*disabled), id); err != nil {
+				return err
+			}
+			if *disabled {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+					return err
+				}
+			}
 		}
-	}
-	if disabled != nil {
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE users SET disabled = ? WHERE id = ?`, boolToInt(*disabled), id); err != nil {
-			return err
-		}
-		if *disabled {
-			s.db.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id)
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *Service) DeleteUser(ctx context.Context, id int64) error {
-	u, err := s.GetByID(ctx, id)
-	if err != nil {
-		return err
-	}
-	if u.Role == RoleAdmin {
-		if n, err := s.adminsBeside(ctx, id); err != nil {
+	return withTx(ctx, s.db, func(tx *sql.Tx) error {
+		u, err := getByIDTx(ctx, tx, id)
+		if err != nil {
 			return err
-		} else if n == 0 {
-			return ErrLastAdmin
 		}
-	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
-	return err
+		if u.Role == RoleAdmin {
+			if n, err := adminsBesideTx(ctx, tx, id); err != nil {
+				return err
+			} else if n == 0 {
+				return ErrLastAdmin
+			}
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+		return err
+	})
 }
 
 func boolToInt(b bool) int {

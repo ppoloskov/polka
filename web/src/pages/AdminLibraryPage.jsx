@@ -1,9 +1,9 @@
 import { t } from "../i18n";
 import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { fetchSettings, importInpx, importStatus, saveSettings, testSmtp, uploadBooks } from "../api/manage";
 import { deleteCollection, fetchCollections, importCollection, rematchCollection, syncCollectionSource } from "../api/collections";
-import "./AdminLibraryPage.css";
 
 const ENRICH_SOURCES = () => [
   { id: "livelib", label: "LiveLib", hint: t("admin.livelib.hint") },
@@ -56,28 +56,19 @@ const AdminLibraryPage = () => {
       .finally(() => setUploading(false));
   };
 
-  // --- inpx import ---
+  // --- inpx import (TanStack Query polling: zero leaked intervals, auto-resumes on reload) ---
+  const qc = useQueryClient();
   const [inpxFile, setInpxFile] = useState(null);
   const [inpxPath, setInpxPath] = useState("");
   const [replace, setReplace] = useState(false);
-  const [status, setStatus] = useState(null);
-  const polling = useRef(null);
 
-  const refreshStatus = () =>
-    importStatus()
-      .then((st) => {
-        setStatus(st);
-        if (!st.running && polling.current) {
-          clearInterval(polling.current);
-          polling.current = null;
-        }
-      })
-      .catch(() => {});
-
-  useEffect(() => {
-    refreshStatus();
-    return () => polling.current && clearInterval(polling.current);
-  }, []);
+  const statusQuery = useQuery({
+    queryKey: ["importStatus"],
+    queryFn: ({ signal }) => importStatus({ signal }),
+    refetchInterval: (q) => (q.state.data?.running ? 1000 : false),
+    retry: false,
+  });
+  const status = statusQuery.data ?? null;
 
   const startImport = () => {
     if (!inpxFile && !inpxPath.trim()) return;
@@ -86,8 +77,7 @@ const AdminLibraryPage = () => {
       .then(() => {
         setInpxFile(null);
         setInpxPath("");
-        refreshStatus();
-        polling.current = setInterval(refreshStatus, 1000);
+        qc.invalidateQueries({ queryKey: ["importStatus"] });
       })
       .catch((err) => {
         alert(err.status === 409 ? t("admin.import.conflict") : t("admin.import.fail"));

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { t } from "../i18n";
 import HomePage from "./HomePage";
 
@@ -12,15 +13,19 @@ const Location = () => {
   return <div data-testid="location">{loc.pathname}</div>;
 };
 
-const renderHome = (config) =>
-  render(
-    <MemoryRouter initialEntries={["/"]}>
-      <Routes>
-        <Route path="/" element={<HomePage config={config} />} />
-        <Route path="*" element={<Location />} />
-      </Routes>
-    </MemoryRouter>
+const renderHome = (config) => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={["/"]}>
+        <Routes>
+          <Route path="/" element={<HomePage config={config} />} />
+          <Route path="*" element={<Location />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>
   );
+};
 
 // Each test sets its own return value; the mock is never reset — in
 // vitest 4 a reset/clear followed by a rejected return value is reported

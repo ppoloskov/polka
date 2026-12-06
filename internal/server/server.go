@@ -1,4 +1,4 @@
-// Package server wires the HTTP API and the embedded SPA together.
+// Package server wires the HTTP API, OIDC/Forward-Auth, and the embedded SPA together.
 package server
 
 import (
@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/klauspost/compress/gzhttp"
 	bundled "github.com/vestigiumincaligne/polka/collections"
 	"github.com/vestigiumincaligne/polka/internal/auth"
 	"github.com/vestigiumincaligne/polka/internal/collections"
@@ -22,6 +23,9 @@ import (
 )
 
 type Server struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	cfg     *config.Config
 	log     *slog.Logger
 	st      *store.Store
@@ -33,61 +37,81 @@ type Server struct {
 	cols    *collections.Service // book collections (collections.db)
 	srcs    sourcesState         // external collection sources sync
 	imp     importState          // state of the background inpx web import
-	reader  readerCache          // parsed books for online reading
-	basic   basicCache           // verified Basic credentials (OPDS)
+	reader  *readerCache         // parsed books for online reading (LRU + singleflight)
+	basic   *basicCache          // verified Basic credentials (expirable LRU + epoch)
 	genres  genreCache           // genre counters for search
+
+	oidc      *oidcHandler
+	proxyAuth *proxyAuthCache
 
 	loginLimiter *rateLimiter // throttle password guessing
 	guestLimiter *rateLimiter // throttle demo guest creation
-	secret       []byte       // key for secrets at rest (SMTP password)
+	secret       []byte       // key for secrets at rest (SMTP password, OIDC state cookie)
 }
 
 func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Library, users *auth.Service, sync *syncer.Syncer, webFS fs.FS) *http.Server {
+	ctx, cancel := context.WithCancel(context.Background())
+	secret, err := loadSecretKey(cfg.DataDir)
+	if err != nil {
+		log.Error("secret key", "error", err)
+	}
 	s := &Server{
+		ctx: ctx, cancel: cancel,
 		cfg: cfg, log: log, st: st, lib: lib, users: users, sync: sync,
-		enrich: enrich.New(filepath.Join(cfg.DataDir, "enrichment.json")),
-		// 10 failed logins / 5 min / IP; 20 new guests / min / IP.
+		enrich:       enrich.New(filepath.Join(cfg.DataDir, "enrichment.json")),
+		reader:       newReaderCache(),
+		basic:        newBasicCache(),
+		proxyAuth:    newProxyAuthCache(),
 		loginLimiter: newRateLimiter(10, 5*time.Minute),
 		guestLimiter: newRateLimiter(20, time.Minute),
-		secret:       loadSecretKey(cfg.DataDir),
+		secret:       secret,
 	}
-	if cfg.DataDir == "" {
-		// tests without a data directory: collections are unavailable
-	} else if cs, err := collections.Open(filepath.Join(cfg.DataDir, "collections.db")); err != nil {
-		log.Error("collections database", "error", err)
-	} else {
-		s.cols = cs
-		if seeded, err := cs.SeedBundled(context.Background(), bundled.FS()); err != nil {
-			log.Warn("bundled collections", "error", err)
-		} else if len(seeded) > 0 {
-			log.Info("bundled collections loaded", "count", len(seeded))
-		}
-		// Matching may be stale after a re-import; recompute in the background.
-		go s.rematchCollections(context.Background())
-		if cfg.DataDir != "" && cfg.Auth != "demo" {
-			go s.sourcesLoop(context.Background())
+	if cfg.DataDir != "" && lib != nil {
+		lib.SetCoverCacheDir(filepath.Join(cfg.DataDir, "covers"))
+	}
+	if cfg.DataDir != "" {
+		if cs, err := collections.Open(filepath.Join(cfg.DataDir, "collections.db")); err != nil {
+			log.Error("collections database", "error", err)
+		} else {
+			s.cols = cs
+			if seeded, err := cs.SeedBundled(ctx, bundled.FS()); err != nil {
+				log.Warn("bundled collections", "error", err)
+			} else if len(seeded) > 0 {
+				log.Info("bundled collections loaded", "count", len(seeded))
+			}
+			if sync == nil {
+				go s.rematchCollections(ctx)
+			}
+			if cfg.Auth != config.AuthDemo {
+				go s.sourcesLoop(ctx)
+			}
 		}
 	}
-	if cfg.Auth == "desktop" {
-		owner, err := users.EnsureLogin(context.Background(), "desktop", "Владелец", auth.RoleAdmin)
+	if cfg.Auth == config.AuthDesktop {
+		owner, err := users.EnsureLogin(ctx, "desktop", "Владелец", auth.RoleAdmin)
 		if err != nil {
 			log.Error("desktop user", "error", err)
 		} else {
 			s.desktop = owner
 		}
 	}
+	go s.sessionCleanupLoop()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 
-	// Authentication
+	// Authentication (local + OIDC)
 	mux.HandleFunc("POST /auth/login", s.handleLogin)
 	mux.HandleFunc("POST /auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /auth/me", s.handleMe)
+	s.registerOIDCRoutes(mux)
 
-	// User management (administrator only).
-	// Absent in desktop mode (single user) and in demo mode.
+	// Per-user OPDS app passwords (server mode, authenticated)
 	if s.desktop == nil && !s.demoMode() {
+		mux.HandleFunc("GET /api/v1/me/app-passwords", s.protected(s.handleAppPasswordsList))
+		mux.HandleFunc("POST /api/v1/me/app-passwords", s.protected(s.handleAppPasswordCreate))
+		mux.HandleFunc("DELETE /api/v1/me/app-passwords/{id}", s.protected(s.handleAppPasswordDelete))
+
 		mux.HandleFunc("GET /admin/users", s.adminOnly(s.handleUsersList))
 		mux.HandleFunc("POST /admin/users", s.adminOnly(s.handleUserCreate))
 		mux.HandleFunc("POST /admin/users/{id}", s.adminOnly(s.handleUserUpdate))
@@ -95,18 +119,14 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 	}
 
 	if s.desktop != nil {
-		// Server connection configuration from the client UI.
 		s.registerDesktopConfigRoutes(mux)
 	}
 
 	if s.sync == nil && !s.demoMode() {
-		// KOReader progress sync (kosync protocol) — server mode only.
 		s.registerKosyncRoutes(mux)
 	}
 
 	if s.sync != nil {
-		// Sync mode: catalog and reading go through proxy/offline cache,
-		// library management and settings are proxied to the server.
 		s.registerSyncRoutes(mux)
 		for _, p := range []string{
 			"POST /admin/books/upload",
@@ -126,7 +146,6 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 			})
 		}
 	} else {
-		// Library management (administrator only; absent in demo mode)
 		if !s.demoMode() {
 			mux.HandleFunc("POST /admin/books/upload", s.adminOnly(s.handleBookUpload))
 			mux.HandleFunc("POST /admin/books/{id}/delete", s.adminOnly(s.handleBookSetDeleted(true)))
@@ -135,10 +154,8 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 			mux.HandleFunc("GET /admin/import/status", s.adminOnly(s.handleImportStatus))
 		}
 
-		// Bulk book export (any logged-in user)
 		mux.HandleFunc("GET /Images/export", s.protected(s.handleExport))
 
-		// Book collections
 		mux.HandleFunc("GET /api/v1/collections", s.protected(s.handleCollectionsList))
 		mux.HandleFunc("GET /api/v1/collections/{slug}", s.protected(s.handleCollectionGet))
 		if !s.demoMode() {
@@ -148,7 +165,7 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 			mux.HandleFunc("POST /admin/collections/sources/{id}/sync", s.adminOnly(s.handleSourceSync))
 		}
 
-		// OPDS catalog for readers (HTTP Basic)
+		// OPDS catalog for readers (HTTP Basic: local password or OPDS app password)
 		mux.HandleFunc("GET /opds", s.opdsAuth(s.handleOpdsRoot))
 		mux.HandleFunc("GET /opds/{$}", s.opdsAuth(s.handleOpdsRoot))
 		mux.HandleFunc("GET /opds/opensearch", s.opdsAuth(s.handleOpdsOpenSearch))
@@ -163,6 +180,10 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 		mux.HandleFunc("GET /opds/genre/{code}", s.opdsAuth(s.handleOpdsGenre))
 		mux.HandleFunc("GET /opds/search", s.opdsAuth(s.handleOpdsSearch))
 		mux.HandleFunc("GET /opds/reading", s.opdsAuth(s.handleOpdsReading))
+		mux.HandleFunc("GET /opds/lists", s.opdsAuth(s.handleOpdsLists))
+		mux.HandleFunc("GET /opds/lists/{id}", s.opdsAuth(s.handleOpdsListBooks))
+		mux.HandleFunc("GET /opds/collections", s.opdsAuth(s.handleOpdsCollections))
+		mux.HandleFunc("GET /opds/collections/{slug}", s.opdsAuth(s.handleOpdsCollectionBooks))
 
 		// Online reading
 		mux.HandleFunc("GET /api/v1/read/{id}", s.protected(s.handleReadMeta))
@@ -194,29 +215,26 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 		mux.HandleFunc("GET /Images/zip/{id}", s.protected(s.handleBookZip))
 		mux.HandleFunc("GET /Images/fb2compact/{id}", s.protected(s.handleBookCompact))
 
-		// Settings (administrator only)
 		if !s.demoMode() {
 			mux.HandleFunc("GET /admin/settings", s.adminOnly(s.handleSettingsGet))
 			mux.HandleFunc("POST /admin/settings", s.adminOnly(s.handleSettingsSave))
 			mux.HandleFunc("POST /admin/smtp/test", s.adminOnly(s.handleSmtpTest))
 		}
 
-		// User data state for desktop clients
 		mux.HandleFunc("GET /api/v1/sync/state", s.protected(s.handleSyncExport))
 		mux.HandleFunc("POST /api/v1/sync/state", s.protected(s.handleSyncMerge))
 	}
 
-	// Ratings are local in every mode (synchronized via state)
 	mux.HandleFunc("POST /api/v1/books/{id}/rating", s.protected(s.maybeSyncAfter(s.handleRateBook)))
-
-	// Send a book to an e-reader by email
 	mux.HandleFunc("GET /api/v1/me/reader-prefs", s.protected(s.handleReaderPrefs))
 	mux.HandleFunc("POST /api/v1/me/reader-prefs", s.protected(s.handleReaderPrefs))
-	mux.HandleFunc("GET /api/v1/me/reader-email", s.protected(s.handleReaderEmail))
-	mux.HandleFunc("POST /api/v1/me/reader-email", s.protected(s.handleReaderEmail))
-	mux.HandleFunc("POST /api/v1/books/{id}/send", s.protected(s.handleSendBook))
 
-	// Reading lists are local in every mode
+	if !s.demoMode() {
+		mux.HandleFunc("GET /api/v1/me/reader-email", s.protected(s.handleReaderEmail))
+		mux.HandleFunc("POST /api/v1/me/reader-email", s.protected(s.handleReaderEmail))
+		mux.HandleFunc("POST /api/v1/books/{id}/send", s.protected(s.handleSendBook))
+	}
+
 	mux.HandleFunc("GET /api/v1/lists", s.protected(s.handleListsGet))
 	mux.HandleFunc("POST /api/v1/lists", s.protected(s.maybeSyncAfter(s.handleListCreate)))
 	mux.HandleFunc("POST /api/v1/lists/{id}", s.protected(s.maybeSyncAfter(s.handleListRename)))
@@ -228,10 +246,55 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 
 	mux.Handle("/", spaHandler(webFS))
 
-	return &http.Server{
+	handler := securityHeaders(cfg, csrfProtection(gzhttp.GzipHandler(s.logRequests(s.maybeDemo(s.authenticate(mux))))))
+	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           securityHeaders(s.logRequests(s.maybeDemo(mux))),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	srv.RegisterOnShutdown(s.closeResources)
+	return srv
+}
+
+func (s *Server) closeResources() {
+	s.cancel()
+	if s.cols != nil {
+		_ = s.cols.Close()
+	}
+}
+
+func (s *Server) invalidateCatalogCaches() {
+	if s.lib != nil {
+		s.lib.ResetCovers()
+	}
+	if s.reader != nil {
+		s.reader.purge()
+	}
+	s.genres.mu.Lock()
+	s.genres.counts = nil
+	s.genres.fetched = time.Time{}
+	s.genres.mu.Unlock()
+	if s.enrich != nil {
+		s.enrich.Clear()
+	}
+}
+
+func (s *Server) sessionCleanupLoop() {
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			if s.users != nil {
+				ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+				_ = s.users.CleanupExpiredSessions(ctx)
+				cancel()
+			}
+		}
 	}
 }
 
@@ -246,7 +309,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "internal error", http.StatusInternalServerError)
 	}
 }
 
@@ -257,7 +320,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	count, err := s.st.BookCount(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.apiError(w, err)
 		return
 	}
 	writeJSON(w, map[string]any{
@@ -267,12 +330,9 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func init() {
-	// Go does not know .webmanifest out of the box.
 	mime.AddExtensionType(".webmanifest", "application/manifest+json")
 }
 
-// spaHandler serves the embedded frontend, falling back to index.html
-// for unknown paths so client-side routing keeps working.
 func spaHandler(webFS fs.FS) http.Handler {
 	fileServer := http.FileServerFS(webFS)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

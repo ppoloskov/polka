@@ -8,10 +8,22 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+var safeExtRe = regexp.MustCompile(`^[a-zA-Z0-9]{1,10}$`)
+
+func sanitizeExt(ext string) (string, error) {
+	ext = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), "."))
+	if ext == "" {
+		return "fb2", nil
+	}
+	if !safeExtRe.MatchString(ext) {
+		return "", fmt.Errorf("invalid book extension %q", ext)
+	}
+	return ext, nil
+}
 
 var ErrOffline = errors.New("book is not available offline")
 
@@ -44,13 +56,13 @@ func (s *Syncer) MakeOffline(ctx context.Context, bookID int64) (*OfflineBook, e
 	if err := json.NewDecoder(resp.Body).Decode(&form); err != nil {
 		return nil, err
 	}
-	ext := strings.TrimPrefix(form.BookForm.Ext, ".")
-	if ext == "" {
-		ext = "fb2"
+	ext, err := sanitizeExt(form.BookForm.Ext)
+	if err != nil {
+		return nil, err
 	}
 
-	// Book file
-	fresp, err := s.request(ctx, http.MethodGet, fmt.Sprintf("/Images/fb2/%d", bookID), nil)
+	// Book file (streaming client without 30s total cap)
+	fresp, err := s.requestWith(ctx, s.dlClient, http.MethodGet, fmt.Sprintf("/Images/fb2/%d", bookID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -58,18 +70,20 @@ func (s *Syncer) MakeOffline(ctx context.Context, bookID int64) (*OfflineBook, e
 	if fresp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("book file: HTTP %d", fresp.StatusCode)
 	}
-	path := s.bookPath(bookID, ext)
-	dst, err := os.Create(path + ".part")
+	name := s.bookFileName(bookID, ext)
+	partName := name + ".part"
+	dst, err := s.offlineFS.Create(partName)
 	if err != nil {
 		return nil, err
 	}
 	size, err := io.Copy(dst, fresp.Body)
 	dst.Close()
 	if err != nil {
-		os.Remove(path + ".part")
+		_ = s.offlineFS.Remove(partName)
 		return nil, err
 	}
-	if err := os.Rename(path+".part", path); err != nil {
+	if err := s.offlineFS.Rename(partName, name); err != nil {
+		_ = s.offlineFS.Remove(partName)
 		return nil, err
 	}
 
@@ -107,7 +121,7 @@ func (s *Syncer) MakeOffline(ctx context.Context, bookID int64) (*OfflineBook, e
 		bookID, book.Title, book.Authors, book.SeriesTitle, book.SeqNumber,
 		book.LibRate, ext, size, cover, coverMime)
 	if err != nil {
-		os.Remove(path)
+		_ = s.offlineFS.Remove(name)
 		return nil, err
 	}
 	s.log.Info("book saved offline", "id", bookID, "title", book.Title, "size", size)
@@ -122,12 +136,14 @@ func (s *Syncer) RemoveOffline(ctx context.Context, bookID int64) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM offline_books WHERE id = ?`, bookID); err != nil {
 		return err
 	}
-	os.Remove(s.bookPath(bookID, b.Ext))
+	if ext, err := sanitizeExt(b.Ext); err == nil {
+		_ = s.offlineFS.Remove(s.bookFileName(bookID, ext))
+	}
 	return nil
 }
 
-func (s *Syncer) bookPath(bookID int64, ext string) string {
-	return filepath.Join(s.dir, fmt.Sprintf("%d.%s", bookID, ext))
+func (s *Syncer) bookFileName(bookID int64, ext string) string {
+	return fmt.Sprintf("%d.%s", bookID, ext)
 }
 
 func (s *Syncer) OfflineBook(ctx context.Context, bookID int64) (*OfflineBook, error) {
@@ -179,7 +195,11 @@ func (s *Syncer) OpenOffline(ctx context.Context, bookID int64) (io.ReadCloser, 
 	if err != nil {
 		return nil, nil, err
 	}
-	f, err := os.Open(s.bookPath(bookID, b.Ext))
+	ext, err := sanitizeExt(b.Ext)
+	if err != nil {
+		return nil, nil, ErrOffline
+	}
+	f, err := s.offlineFS.Open(s.bookFileName(bookID, ext))
 	if err != nil {
 		return nil, nil, ErrOffline
 	}

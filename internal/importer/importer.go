@@ -40,6 +40,43 @@ func ImportInpxPreservingIDsFrom(ctx context.Context, log *slog.Logger, st *stor
 	return importInpx(ctx, log, st, path, sourceName, onProgress, ids, maxID)
 }
 
+// ReplaceInpx atomically replaces the catalog via an unjournaled staging DB.
+// The live catalog continues serving reads until the swap succeeds and stays
+// untouched if the INPX file is missing, unreadable, or corrupt.
+// Legacy databases without meta.inpx_filename are identity-unknown per AGENTS.md
+// and do not auto-match old IDs.
+func ReplaceInpx(ctx context.Context, log *slog.Logger, st *store.Store, path, sourceName string, onProgress Progress) (store.ImportStats, error) {
+	var stats store.ImportStats
+	sourceName = filepath.Base(strings.ReplaceAll(sourceName, "\\", "/"))
+	if sourceName == "." || sourceName == "" {
+		sourceName = filepath.Base(path)
+	}
+	// Pre-validate INPX archive before touching the database.
+	probe, err := inpx.Open(path)
+	if err != nil {
+		return stats, err
+	}
+	_ = probe.Close()
+
+	ids, maxID, err := st.StableBookIDs(ctx)
+	if err != nil {
+		return stats, err
+	}
+	oldSourceName := st.GetMeta(ctx, "inpx_filename", "")
+	if oldSourceName == "" || oldSourceName != sourceName {
+		// Legacy DBs (empty inpx_filename) and different-source catalogs start a
+		// fresh ID range above maxID instead of fuzzy-matching old IDs.
+		ids = map[string]int64{}
+	}
+
+	err = st.ReplaceFromStaging(ctx, func(staging *store.Store) error {
+		var impErr error
+		stats, impErr = importInpx(ctx, log, staging, path, sourceName, onProgress, ids, maxID)
+		return impErr
+	})
+	return stats, err
+}
+
 func importInpx(ctx context.Context, log *slog.Logger, st *store.Store, path, sourceName string, onProgress Progress, ids map[string]int64, maxID int64) (store.ImportStats, error) {
 	var stats store.ImportStats
 	sourceName = filepath.Base(strings.ReplaceAll(sourceName, "\\", "/"))
@@ -47,16 +84,16 @@ func importInpx(ctx context.Context, log *slog.Logger, st *store.Store, path, so
 		sourceName = filepath.Base(path)
 	}
 
-	fingerprint, err := fileFingerprint(path)
-	if err != nil {
-		return stats, err
-	}
-
 	f, err := inpx.Open(path)
 	if err != nil {
 		return stats, err
 	}
 	defer f.Close()
+
+	fingerprint, err := fileFingerprint(path)
+	if err != nil {
+		return stats, err
+	}
 
 	if name := f.CollectionName(); name != "" {
 		log.Info("collection", "name", name)

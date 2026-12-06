@@ -1,7 +1,29 @@
 package store
 
 // The schema version is stored in PRAGMA user_version.
-const schemaVersion = 5
+const schemaVersion = 6
+
+// v6: denormalized books.authors_json (eliminates 2 correlated subqueries per row)
+// and materialized genre_counts (O(1) GenresWithCounts and rarest-genre SimilarBooks).
+const schemaV6Backfill = `
+CREATE TABLE IF NOT EXISTS genre_counts (
+	genre_id INTEGER PRIMARY KEY,
+	count    INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+UPDATE books SET authors_json = coalesce((
+	SELECT json_group_array(json_object('id', id, 'name', name))
+	FROM (
+		SELECT a.id AS id, trim(a.last_name || ' ' || a.first_name) AS name
+		FROM book_authors ba JOIN authors a ON a.id = ba.author_id
+		WHERE ba.book_id = books.id
+		ORDER BY ba.author_id
+	)
+), '[]');
+INSERT OR REPLACE INTO genre_counts (genre_id, count)
+SELECT bg.genre_id, count(*)
+FROM book_genres bg JOIN books b ON b.id = bg.book_id AND b.deleted = 0
+GROUP BY bg.genre_id;
+`
 
 // v5: a book may belong to several series. Keep books.series_id/series_num
 // as the primary series for existing cards and recommendations.
@@ -18,25 +40,18 @@ INSERT OR IGNORE INTO book_series (book_id, series_id, series_num)
 SELECT id, series_id, coalesce(series_num, 0) FROM books WHERE series_id IS NOT NULL;
 `
 
-// v4: KOReader partial-MD5 digests of served book files — the bridge
-// between kosync documents and catalog books. Recomputed lazily (on
-// download), so a re-import simply starts collecting them again.
 const schemaV4 = `
-CREATE TABLE book_digests (
+CREATE TABLE IF NOT EXISTS book_digests (
 	digest  TEXT PRIMARY KEY,
 	book_id INTEGER NOT NULL
 ) WITHOUT ROWID;
 `
 
-// v3: ISBN for search. Populated on web upload and lazily —
-// on the first view of the book card (from the file's publish-info).
 const schemaV3 = `
 ALTER TABLE books ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_books_isbn ON books (isbn) WHERE isbn != '';
 `
 
-// v2 catches up databases created before duplicate hashes existed.
-// Fresh databases get these columns right away in schemaV1.
 const schemaV2 = `
 ALTER TABLE books ADD COLUMN file_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE books ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';
@@ -74,29 +89,35 @@ CREATE TABLE genres (
 	name TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE genre_counts (
+	genre_id INTEGER PRIMARY KEY,
+	count    INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
 CREATE TABLE keywords (
 	id   INTEGER PRIMARY KEY,
 	name TEXT NOT NULL UNIQUE
 );
 
 CREATE TABLE books (
-	id         INTEGER PRIMARY KEY,
-	lib_id     TEXT NOT NULL DEFAULT '',
-	title      TEXT NOT NULL,
-	series_id  INTEGER,
-	series_num INTEGER,
-	folder_id  INTEGER NOT NULL REFERENCES folders (id),
-	file       TEXT NOT NULL,
-	ext        TEXT NOT NULL DEFAULT 'fb2',
-	size       INTEGER NOT NULL DEFAULT 0,
-	lang       TEXT NOT NULL DEFAULT '',
-	year       INTEGER,
-	added      TEXT NOT NULL DEFAULT '',
-	lib_rate   REAL NOT NULL DEFAULT 0,
-	deleted    INTEGER NOT NULL DEFAULT 0,
+	id           INTEGER PRIMARY KEY,
+	lib_id       TEXT NOT NULL DEFAULT '',
+	title        TEXT NOT NULL,
+	series_id    INTEGER,
+	series_num   INTEGER,
+	folder_id    INTEGER NOT NULL REFERENCES folders (id),
+	file         TEXT NOT NULL,
+	ext          TEXT NOT NULL DEFAULT 'fb2',
+	size         INTEGER NOT NULL DEFAULT 0,
+	lang         TEXT NOT NULL DEFAULT '',
+	year         INTEGER,
+	added        TEXT NOT NULL DEFAULT '',
+	lib_rate     REAL NOT NULL DEFAULT 0,
+	deleted      INTEGER NOT NULL DEFAULT 0,
 	file_hash    TEXT NOT NULL DEFAULT '',
 	content_hash TEXT NOT NULL DEFAULT '',
-	isbn         TEXT NOT NULL DEFAULT ''
+	isbn         TEXT NOT NULL DEFAULT '',
+	authors_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE book_series (
@@ -125,7 +146,6 @@ CREATE TABLE book_keywords (
 	PRIMARY KEY (book_id, keyword_id)
 ) WITHOUT ROWID;
 
--- KOReader partial-MD5 digests of served files (see schemaV4).
 CREATE TABLE book_digests (
 	digest  TEXT PRIMARY KEY,
 	book_id INTEGER NOT NULL
@@ -149,14 +169,10 @@ CREATE VIRTUAL TABLE series_search USING fts5(
 );
 `
 
-// Indexes are kept separate: during bulk import it is cheaper to
-// build them after the data is loaded than to maintain them on every insert.
 var schemaIndexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_book_series_series ON book_series (series_id, book_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_books_series ON books (series_id) WHERE series_id IS NOT NULL`,
 	`CREATE INDEX IF NOT EXISTS idx_books_folder ON books (folder_id)`,
-	// (added, id) and (lib_rate, id) serve shelf ORDER BYs: a reverse index
-	// scan yields a DESC selection with LIMIT without a full sort.
 	`CREATE INDEX IF NOT EXISTS idx_books_added ON books (added, id) WHERE deleted = 0`,
 	`CREATE INDEX IF NOT EXISTS idx_books_rate ON books (lib_rate, id) WHERE deleted = 0`,
 	`CREATE INDEX IF NOT EXISTS idx_book_authors_author ON book_authors (author_id, book_id)`,

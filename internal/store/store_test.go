@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vestigiumincaligne/polka/internal/sqlitedrv"
 )
@@ -98,25 +99,33 @@ func TestMigrateFromV1(t *testing.T) {
 	for _, line := range []string{
 		"\tfile_hash    TEXT NOT NULL DEFAULT '',\n",
 		"\tcontent_hash TEXT NOT NULL DEFAULT '',\n",
-		"\tisbn         TEXT NOT NULL DEFAULT ''\n",
+		"\tisbn         TEXT NOT NULL DEFAULT '',\n",
+		"\tauthors_json TEXT NOT NULL DEFAULT '[]'\n",
 	} {
 		if !strings.Contains(legacy, line) {
 			t.Fatalf("schemaV1 changed, adjust the test: %q", line)
 		}
 		legacy = strings.Replace(legacy, line, "", 1)
 	}
-	legacy = strings.Replace(legacy, "\tdeleted    INTEGER NOT NULL DEFAULT 0,\n", "\tdeleted    INTEGER NOT NULL DEFAULT 0\n", 1)
-	// v1 databases had no digests table either (added in v4).
-	digests := legacy[strings.Index(legacy, "-- KOReader"):strings.Index(legacy, "CREATE VIRTUAL TABLE book_search")]
-	if digests == "" {
-		t.Fatal("schemaV1 changed: digests block not found")
+	legacy = strings.Replace(legacy, "\tdeleted      INTEGER NOT NULL DEFAULT 0,\n", "\tdeleted      INTEGER NOT NULL DEFAULT 0\n", 1)
+	// Strip tables added after v1 (genre_counts, book_series, book_digests).
+	for _, block := range [][2]string{
+		{"CREATE TABLE genre_counts", "CREATE TABLE keywords"},
+		{"CREATE TABLE book_series", "CREATE TABLE book_authors"},
+		{"CREATE TABLE book_digests", "CREATE VIRTUAL TABLE book_search"},
+	} {
+		s, e := strings.Index(legacy, block[0]), strings.Index(legacy, block[1])
+		if s < 0 || e <= s {
+			t.Fatalf("schemaV1 changed: block %q not found", block[0])
+		}
+		legacy = legacy[:s] + legacy[e:]
 	}
-	legacy = strings.Replace(legacy, digests, "", 1)
 	if _, err := db.Exec(legacy); err != nil {
 		t.Fatalf("legacy schema: %v", err)
 	}
 	if _, err := db.Exec(`INSERT INTO folders (id, name) VALUES (1, 'a.zip');
-		INSERT INTO books (title, folder_id, file) VALUES ('Старая книга', 1, '1')`); err != nil {
+		INSERT INTO series (id, title) VALUES (1, 'Старая серия');
+		INSERT INTO books (title, series_id, series_num, folder_id, file) VALUES ('Старая книга', 1, 3, 1, '1')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
@@ -144,6 +153,9 @@ func TestMigrateFromV1(t *testing.T) {
 	ctx := context.Background()
 	if n, _ := st.BookCount(ctx); n != 1 {
 		t.Errorf("legacy data lost: %d books", n)
+	}
+	if sr, err := st.BookSeries(ctx, 1); err != nil || len(sr) != 1 || sr[0].Title != "Старая серия" || sr[0].SeqNumber != 3 {
+		t.Errorf("v5 book_series backfill from v1 failed: %+v, %v", sr, err)
 	}
 	// The migrated database accepts new-style writes.
 	if _, err := st.AddBook(ctx, &BookInput{Title: "Новая", Folder: "a.zip", File: "2", Ext: "fb2", ISBN: "978-5-17-080090-2"}); err != nil {
@@ -644,5 +656,211 @@ func TestSearchRanking(t *testing.T) {
 	}
 	if page1[0].Title != "Дюна" || page2[0].Title == "Дюна" {
 		t.Errorf("opds order: %v / %v", titles(page1), titles(page2))
+	}
+}
+
+func TestReadDBConcurrentReadDuringWriteTx(t *testing.T) {
+	st, _ := newLibrary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Hold the single writer connection open in a transaction.
+	tx, err := st.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	done := make(chan error, 1)
+	go func() {
+		n, err := st.BookCount(ctx)
+		if err != nil {
+			done <- err
+			return
+		}
+		if n != 6 {
+			done <- fmt.Errorf("BookCount = %d, want 6", n)
+			return
+		}
+		books, _, err := st.ShelfBooks(ctx, "newest", 10, 0)
+		if err != nil {
+			done <- err
+			return
+		}
+		if len(books) != 6 {
+			done <- fmt.Errorf("ShelfBooks len = %d, want 6", len(books))
+			return
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("concurrent read failed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("concurrent read blocked while write tx was open")
+	}
+}
+
+func TestFTSPunctuationAndMiddleNameRestore(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "punct.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	id, err := st.AddBook(ctx, &BookInput{
+		Title:   "«Война — мир»",
+		Authors: []AuthorName{{Last: "Толстой", First: "Лев", Middle: "Николаевич"}},
+		Folder:  "a.zip", File: "1", Ext: "fb2", Lang: "ru", Added: "2024-01-01",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, q := range []string{"Война — мир", "«Война»", "Война\u00a0мир"} {
+		got, err := st.SearchTitles(ctx, q, 10)
+		if err != nil || len(got) != 1 || got[0].ID != id {
+			t.Errorf("SearchTitles(%q) = %+v, %v", q, got, err)
+		}
+	}
+
+	// Delete and restore: middle_name must be preserved in FTS5 restore.
+	if err := st.SetBookDeleted(ctx, id, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetBookDeleted(ctx, id, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.SearchBooks(ctx, "Николаевич", 10, 0)
+	if err != nil || len(got) != 1 || got[0].ID != id {
+		t.Errorf("restored book missing middle_name in FTS: %+v, %v", got, err)
+	}
+	if len(got[0].Authors) != 1 || got[0].Authors[0].Name != "Толстой Лев" || len(got[0].AuthorIDs) != 1 {
+		t.Errorf("book Authors/AuthorIDs mismatch: %+v", got[0])
+	}
+}
+
+func TestBooksByIDsChunking(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "chunk.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	im, err := st.NewImport(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 1200
+	for i := 0; i < total; i++ {
+		if err := im.Add(&BookInput{
+			Title:   fmt.Sprintf("Book %d", i),
+			Authors: []AuthorName{{Last: fmt.Sprintf("Author%d", i%10)}},
+			Folder:  "a.zip", File: fmt.Sprint(i), Ext: "fb2", Added: "2024-01-01",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := im.Finish(); err != nil {
+		t.Fatal(err)
+	}
+
+	ids := make([]int64, total)
+	for i := range ids {
+		ids[i] = int64(total - i) // reverse order
+	}
+	books, err := st.BooksByIDs(ctx, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(books) != total {
+		t.Fatalf("BooksByIDs len = %d, want %d", len(books), total)
+	}
+	if books[0].ID != total || books[total-1].ID != 1 {
+		t.Errorf("order not preserved: first=%d last=%d", books[0].ID, books[total-1].ID)
+	}
+	if len(books[0].Authors) != 1 || len(books[0].AuthorIDs) != 1 || books[0].AuthorNames == "" {
+		t.Errorf("authors not populated in BooksByIDs: %+v", books[0])
+	}
+
+	files, err := st.BookFilesByIDs(ctx, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != total {
+		t.Fatalf("BookFilesByIDs len = %d, want %d", len(files), total)
+	}
+}
+
+func TestImportSoftDeletedDBAndBeginRollback(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "import_err.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	id, err := st.AddBook(ctx, &BookInput{Title: "Hidden", Folder: "a.zip", File: "1", Ext: "fb2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetBookDeleted(ctx, id, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.NewImport(ctx); err == nil {
+		t.Fatal("NewImport must refuse DB containing only soft-deleted books")
+	}
+	if err := st.Clear(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate begin() prepare failure after BeginTx succeeds: must rollback and not deadlock s.db.
+	if _, err := st.DB().Exec(`DROP TABLE keywords`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.NewImport(ctx); err == nil {
+		t.Fatal("expected NewImport to fail when keywords table is missing")
+	}
+
+	// Single writer pool connection must still be available immediately.
+	checkCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := st.SetMeta(checkCtx, "after_err", "ok"); err != nil {
+		t.Fatalf("writer pool deadlocked after failed NewImport: %v", err)
+	}
+}
+
+func TestBookIdentityNonCollision(t *testing.T) {
+	auth := []AuthorName{{Last: "Smith", First: "John"}}
+	cpp := BookIdentity("C++", auth)
+	c := BookIdentity("C", auth)
+	csharp := BookIdentity("C#", auth)
+	if cpp == "" || c == "" || csharp == "" {
+		t.Fatalf("empty identity: %q %q %q", cpp, c, csharp)
+	}
+	if cpp == c || cpp == csharp || c == csharp {
+		t.Errorf("C family collision: C++=%q C=%q C#=%q", cpp, c, csharp)
+	}
+
+	alpha := BookIdentity("Book α", auth)
+	beta := BookIdentity("Book β", auth)
+	if alpha == "" || beta == "" || alpha == beta {
+		t.Errorf("Greek letter collision: α=%q β=%q", alpha, beta)
+	}
+
+	cjk1 := BookIdentity("吾輩は猫である", []AuthorName{{Last: "夏目", First: "漱石"}})
+	cjk2 := BookIdentity("坊っちゃん", []AuthorName{{Last: "夏目", First: "漱石"}})
+	if cjk1 == "" || cjk2 == "" || cjk1 == cjk2 {
+		t.Errorf("CJK collision: %q vs %q", cjk1, cjk2)
+	}
+
+	// Whitespace/case normalization still matches equivalent titles.
+	if BookIdentity("  Book   α ", auth) != alpha {
+		t.Errorf("whitespace/case normalization failed")
 	}
 }

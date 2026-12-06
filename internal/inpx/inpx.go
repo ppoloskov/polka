@@ -24,6 +24,10 @@ const (
 
 	// Default field order when structure.info is missing.
 	defaultStructure = "AUTHOR;GENRE;TITLE;SERIES;SERNO;FILE;SIZE;LIBID;DEL;EXT;DATE;LANG;LIBRATE;KEYWORDS;YEAR;SOURCELIB"
+
+	maxInfoBytes     = 1 << 20 // 1 MiB cap for structure.info / collection.info
+	maxLineBytes     = 1 << 20 // 1 MiB cap per .inp record line
+	maxTotalInpBytes = 1 << 30 // 1 GiB cap across all .inp entries in an archive
 )
 
 type Author struct {
@@ -69,17 +73,26 @@ func Open(filePath string) (*File, error) {
 	for _, entry := range zr.File {
 		switch strings.ToLower(entry.Name) {
 		case structureEntry:
-			if s, err := readAll(entry); err == nil && strings.TrimSpace(s) != "" {
+			s, err := readAll(entry)
+			if err != nil {
+				zr.Close()
+				return nil, fmt.Errorf("read %s: %w", entry.Name, err)
+			}
+			s = strings.TrimPrefix(s, "\uFEFF")
+			if strings.TrimSpace(s) != "" {
 				structure = s
 			}
 		case collectionEntry:
-			if s, err := readAll(entry); err == nil {
-				s = strings.TrimPrefix(s, "\uFEFF")
-				lines := strings.SplitN(strings.ReplaceAll(s, "\r\n", "\n"), "\n", 2)
-				f.name = strings.TrimSpace(lines[0])
-				if len(lines) > 1 {
-					f.desc = strings.TrimSpace(lines[1])
-				}
+			s, err := readAll(entry)
+			if err != nil {
+				zr.Close()
+				return nil, fmt.Errorf("read %s: %w", entry.Name, err)
+			}
+			s = strings.TrimPrefix(s, "\uFEFF")
+			lines := strings.SplitN(strings.ReplaceAll(s, "\r\n", "\n"), "\n", 2)
+			f.name = strings.TrimSpace(lines[0])
+			if len(lines) > 1 {
+				f.desc = strings.TrimSpace(lines[1])
 			}
 		default:
 			if strings.EqualFold(path.Ext(entry.Name), ".inp") {
@@ -88,7 +101,7 @@ func Open(filePath string) (*File, error) {
 		}
 	}
 	for _, field := range strings.Split(structure, ";") {
-		if field = strings.TrimSpace(field); field != "" {
+		if field = strings.ToUpper(strings.TrimSpace(field)); field != "" {
 			f.fields = append(f.fields, field)
 		}
 	}
@@ -108,15 +121,38 @@ func (f *File) CollectionDescription() string { return f.desc }
 
 // Records sequentially calls fn for every record of all .inp files.
 func (f *File) Records(fn func(*Record) error) error {
+	remaining := int64(maxTotalInpBytes)
 	for _, inp := range f.inps {
-		if err := f.readInp(inp, fn); err != nil {
+		if err := f.readInp(inp, &remaining, fn); err != nil {
 			return fmt.Errorf("%s: %w", inp.Name, err)
 		}
 	}
 	return nil
 }
 
-func (f *File) readInp(inp *zip.File, fn func(*Record) error) error {
+type limitedReader struct {
+	r         io.Reader
+	remaining *int64
+}
+
+func (l *limitedReader) Read(p []byte) (int, error) {
+	if *l.remaining <= 0 {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("inpx total .inp size exceeds %d bytes", maxTotalInpBytes)
+		}
+		return 0, err
+	}
+	if int64(len(p)) > *l.remaining {
+		p = p[:*l.remaining]
+	}
+	n, err := l.r.Read(p)
+	*l.remaining -= int64(n)
+	return n, err
+}
+
+func (f *File) readInp(inp *zip.File, remaining *int64, fn func(*Record) error) error {
 	rc, err := inp.Open()
 	if err != nil {
 		return err
@@ -128,23 +164,21 @@ func (f *File) readInp(inp *zip.File, fn func(*Record) error) error {
 	base := strings.TrimSuffix(path.Base(inp.Name), path.Ext(inp.Name))
 	defaultFolder := base + ".zip"
 
-	r := bufio.NewReaderSize(rc, 1<<20)
-	for lineNo := 1; ; lineNo++ {
-		line, err := r.ReadString('\n')
-		if line != "" {
-			if rec := parseLine(line, f.fields, defaultFolder); rec != nil {
-				if err := fn(rec); err != nil {
-					return err
-				}
+	sc := bufio.NewScanner(&limitedReader{r: rc, remaining: remaining})
+	sc.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		if rec := parseLine(sc.Text(), f.fields, defaultFolder); rec != nil {
+			if err := fn(rec); err != nil {
+				return err
 			}
 		}
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("line %d: %w", lineNo, err)
-		}
 	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("line %d: %w", lineNo+1, err)
+	}
+	return nil
 }
 
 func parseLine(line string, fields []string, defaultFolder string) *Record {
@@ -254,6 +288,12 @@ func readAll(f *zip.File) (string, error) {
 		return "", err
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(rc)
-	return string(b), err
+	b, err := io.ReadAll(io.LimitReader(rc, maxInfoBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxInfoBytes {
+		return "", fmt.Errorf("%s exceeds %d bytes", f.Name, maxInfoBytes)
+	}
+	return string(b), nil
 }

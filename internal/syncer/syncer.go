@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -126,8 +127,12 @@ type Syncer struct {
 	online   atomic.Bool
 	lastSync atomic.Value // time.Time
 
+	syncMu    gosync.Mutex // serializes SyncNow
 	timerMu   gosync.Mutex
 	syncTimer *time.Timer
+	closed    bool
+	offlineFS *os.Root
+	dlClient  *http.Client // streaming client without total 30s timeout for large books
 }
 
 const offlineSchema = `
@@ -148,34 +153,57 @@ CREATE TABLE IF NOT EXISTS offline_books (
 `
 
 func New(dataDir string, cfg Config, users *auth.Service, log *slog.Logger) (*Syncer, error) {
-	remote, err := url.Parse(strings.TrimRight(cfg.Server, "/"))
-	if err != nil || remote.Host == "" {
+	cfg.Server = strings.TrimRight(strings.TrimSpace(cfg.Server), "/")
+	remote, err := url.Parse(cfg.Server)
+	if err != nil || remote.Host == "" || (remote.Scheme != "http" && remote.Scheme != "https") {
 		return nil, fmt.Errorf("bad server url %q", cfg.Server)
 	}
 
 	dir := filepath.Join(dataDir, "offline-books")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	offlineFS, err := os.OpenRoot(dir)
+	if err != nil {
 		return nil, err
 	}
 	db, err := sqlitedrv.Open(filepath.Join(dataDir, "offline.db"), sqlitedrv.Options{
-		WAL: true, BusyTimeout: 10000,
+		WAL: true, SyncNormal: true, BusyTimeout: 10000,
 	})
 	if err != nil {
+		offlineFS.Close()
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(offlineSchema); err != nil {
 		db.Close()
+		offlineFS.Close()
 		return nil, err
 	}
 
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		prev := via[len(via)-1]
+		if !strings.EqualFold(req.URL.Host, prev.URL.Host) || (prev.URL.Scheme == "https" && req.URL.Scheme != "https") {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}
+
 	s := &Syncer{
-		cfg:    cfg,
-		log:    log,
-		users:  users,
-		db:     db,
-		dir:    dir,
-		client: &http.Client{Timeout: 30 * time.Second},
+		cfg:       cfg,
+		log:       log,
+		users:     users,
+		db:        db,
+		dir:       dir,
+		offlineFS: offlineFS,
+		client:    &http.Client{Timeout: 30 * time.Second, CheckRedirect: checkRedirect},
+		dlClient: &http.Client{
+			Transport:     &http.Transport{ResponseHeaderTimeout: 30 * time.Second},
+			CheckRedirect: checkRedirect,
+		},
 		remote: remote,
 	}
 	s.lastSync.Store(time.Time{})
@@ -187,14 +215,28 @@ func New(dataDir string, cfg Config, users *auth.Service, log *slog.Logger) (*Sy
 			pr.Out.Header.Del("Cookie") // the server does not need the local session
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			s.online.Store(false)
+			if !errors.Is(err, context.Canceled) && r.Context().Err() == nil {
+				s.online.Store(false)
+			}
 			http.Error(w, "server unavailable", http.StatusBadGateway)
 		},
 	}
 	return s, nil
 }
 
-func (s *Syncer) Close() error { return s.db.Close() }
+func (s *Syncer) Close() error {
+	s.timerMu.Lock()
+	s.closed = true
+	if s.syncTimer != nil {
+		s.syncTimer.Stop()
+		s.syncTimer = nil
+	}
+	s.timerMu.Unlock()
+	if s.offlineFS != nil {
+		_ = s.offlineFS.Close()
+	}
+	return s.db.Close()
+}
 
 func (s *Syncer) Server() string { return s.cfg.Server }
 
@@ -210,9 +252,12 @@ func (s *Syncer) Proxy(w http.ResponseWriter, r *http.Request) {
 	s.proxy.ServeHTTP(w, r)
 }
 
-// request performs a request to the server with Basic authentication.
-func (s *Syncer) request(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, s.cfg.Server+path, body)
+func (s *Syncer) requestWith(ctx context.Context, client *http.Client, method, path string, body io.Reader) (*http.Response, error) {
+	base := strings.TrimRight(s.cfg.Server, "/")
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -220,12 +265,19 @@ func (s *Syncer) request(ctx context.Context, method, path string, body io.Reade
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := s.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		s.online.Store(false)
+		if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			s.online.Store(false)
+		}
 		return nil, err
 	}
 	return resp, nil
+}
+
+// request performs a request to the server with Basic authentication.
+func (s *Syncer) request(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+	return s.requestWith(ctx, s.client, method, path, body)
 }
 
 // CheckOnline polls the server and updates the status.
@@ -265,6 +317,9 @@ func (s *Syncer) Run(ctx context.Context) {
 
 // SyncNow performs a two-way state exchange: pull with LWW merge, then push.
 func (s *Syncer) SyncNow(ctx context.Context) error {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
 	ownerID, err := s.ownerID(ctx)
 	if err != nil {
 		return err
@@ -275,8 +330,13 @@ func (s *Syncer) SyncNow(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("pull: %w", err)
 	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return fmt.Errorf("pull: HTTP %d", resp.StatusCode)
+	}
 	var remote auth.SyncState
-	err = json.NewDecoder(resp.Body).Decode(&remote)
+	err = json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&remote)
 	resp.Body.Close()
 	if err != nil {
 		return fmt.Errorf("pull decode: %w", err)
@@ -343,12 +403,18 @@ var syncDebounce = 3 * time.Second
 func (s *Syncer) RequestSync() {
 	s.timerMu.Lock()
 	defer s.timerMu.Unlock()
+	if s.closed {
+		return
+	}
 	if s.syncTimer != nil {
 		s.syncTimer.Stop()
 	}
 	s.syncTimer = time.AfterFunc(syncDebounce, func() {
-		if !s.Online() {
-			return // offline: changes will arrive once connectivity is restored
+		s.timerMu.Lock()
+		closed := s.closed
+		s.timerMu.Unlock()
+		if closed || !s.Online() {
+			return // offline or closed
 		}
 		if err := s.SyncNow(context.Background()); err != nil {
 			s.log.Warn("sync after change", "error", err)

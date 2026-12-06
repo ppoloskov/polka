@@ -298,16 +298,19 @@ func TestDemoMode(t *testing.T) {
 			t.Errorf("%s must not be an API route in demo mode", p)
 		}
 	}
-	// Guest creation is rate-limited per IP.
+	// Guest creation is rate-limited per IP (while /api/v1/health stays exempt).
 	limited := false
 	for i := 0; i < 30; i++ {
-		if code(t, &http.Client{}, "GET", f.ts.URL+"/api/v1/health", "") == http.StatusTooManyRequests {
+		if code(t, &http.Client{}, "GET", f.ts.URL+"/auth/me", "") == http.StatusTooManyRequests {
 			limited = true
 			break
 		}
 	}
 	if !limited {
 		t.Error("guest provisioning must be rate-limited")
+	}
+	if code(t, &http.Client{}, "GET", f.ts.URL+"/api/v1/health", "") != http.StatusOK {
+		t.Error("/api/v1/health must remain exempt from guest rate limiting")
 	}
 	// A guest is a real session: logout works and the next visit is a new guest.
 	code(t, c, "POST", f.ts.URL+"/auth/logout", "")

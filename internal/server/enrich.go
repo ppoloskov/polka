@@ -21,17 +21,21 @@ func (s *Server) enrichEnabled(r *http.Request) map[string]bool {
 	return enabled
 }
 
-// GET /main/getBooks/getExternalEnrichment?bookId&title&author&isbn
+// GET /main/getBooks/getExternalEnrichment?bookId=...
+// Looks up title/author from the catalog DB by validated bookId to prevent cache poisoning.
 func (s *Server) handleGetEnrichment(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	bookID := q.Get("bookId")
-	title := strings.TrimSpace(strings.ReplaceAll(q.Get("title"), "+", " "))
-	author := strings.TrimSpace(strings.ReplaceAll(q.Get("author"), "+", " "))
-	if bookID == "" || title == "" {
-		http.Error(w, "bookId and title are required", http.StatusBadRequest)
+	idStr := r.URL.Query().Get("bookId")
+	bookID, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || bookID <= 0 {
+		http.Error(w, "valid bookId is required", http.StatusBadRequest)
 		return
 	}
-	res := s.enrich.Get(r.Context(), bookID, title, author, s.enrichEnabled(r))
+	d, err := s.st.BookDetails(r.Context(), bookID)
+	if err != nil {
+		s.apiError(w, err)
+		return
+	}
+	res := s.enrich.Get(r.Context(), idStr, d.Title, d.AuthorNames, s.enrichEnabled(r))
 	writeJSON(w, res)
 }
 

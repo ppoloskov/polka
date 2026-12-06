@@ -188,9 +188,8 @@ func Slugify(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = slugRe.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-")
-	if len(s) > 64 {
-		s = s[:64]
-		s = strings.Trim(s, "-")
+	if runes := []rune(s); len(runes) > 64 {
+		s = strings.Trim(string(runes[:64]), "-")
 	}
 	return s
 }
@@ -203,7 +202,7 @@ type Service struct {
 
 func Open(path string) (*Service, error) {
 	db, err := sqlitedrv.Open(path, sqlitedrv.Options{
-		WAL: true, BusyTimeout: 10000, ForeignKeys: true,
+		WAL: true, SyncNormal: true, BusyTimeout: 10000, ForeignKeys: true,
 	})
 	if err != nil {
 		return nil, err
@@ -447,25 +446,48 @@ func (s *Service) CollectionsOfBook(ctx context.Context, bookID int64) ([]Collec
 }
 
 func (s *Service) Delete(ctx context.Context, slug string) error {
-	c, err := s.Get(ctx, slug)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if c.Origin != "" {
-		if _, err := s.db.ExecContext(ctx,
+	defer tx.Rollback()
+
+	var id int64
+	var origin string
+	err = tx.QueryRowContext(ctx, `SELECT id, origin FROM collections WHERE slug = ?`, slug).Scan(&id, &origin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if origin != "" {
+		if _, err := tx.ExecContext(ctx,
 			`INSERT OR IGNORE INTO hidden_bundled (slug) VALUES (?)`, slug); err != nil {
 			return err
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM collections WHERE id = ?`, c.ID)
-	return err
+	if _, err := tx.ExecContext(ctx, `DELETE FROM collections WHERE id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Hidden reports whether the administrator deleted a collection with this slug; do not restore it.
 func (s *Service) Hidden(ctx context.Context, slug string) bool {
+	hidden, err := s.isHidden(ctx, slug)
+	if err != nil {
+		return false
+	}
+	return hidden
+}
+
+func (s *Service) isHidden(ctx context.Context, slug string) (bool, error) {
 	var n int
-	s.db.QueryRowContext(ctx, `SELECT count(*) FROM hidden_bundled WHERE slug = ?`, slug).Scan(&n)
-	return n > 0
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM hidden_bundled WHERE slug = ?`, slug).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // SlugsByOrigin returns the slugs of collections with the given origin (what is
@@ -510,7 +532,11 @@ func (s *Service) SeedBundled(ctx context.Context, fsys fs.FS) ([]string, error)
 		if perr != nil {
 			return seeded, fmt.Errorf("%s: %w", e.Name(), perr)
 		}
-		if s.Hidden(ctx, f.Slug) {
+		hidden, err := s.isHidden(ctx, f.Slug)
+		if err != nil {
+			return seeded, fmt.Errorf("%s: %w", e.Name(), err)
+		}
+		if hidden {
 			continue
 		}
 		if c, err := s.Get(ctx, f.Slug); err == nil && !c.Bundled() {
@@ -527,7 +553,9 @@ func (s *Service) SeedBundled(ctx context.Context, fsys fs.FS) ([]string, error)
 // Count returns the number of collections (for the UI config).
 func (s *Service) Count(ctx context.Context) int {
 	var n int
-	s.db.QueryRowContext(ctx, `SELECT count(*) FROM collections`).Scan(&n)
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM collections`).Scan(&n); err != nil {
+		return 0
+	}
 	return n
 }
 
@@ -555,6 +583,12 @@ func (s *Service) Match(ctx context.Context, m Matcher, slug string) (*MatchStat
 	if err != nil {
 		return nil, err
 	}
+	type itemUpdate struct {
+		id     int64
+		bookID int64
+		kind   string
+	}
+	var updates []itemUpdate
 	st := &MatchStats{Slug: slug, Total: len(items)}
 	for _, it := range items {
 		if err := ctx.Err(); err != nil {
@@ -562,21 +596,38 @@ func (s *Service) Match(ctx context.Context, m Matcher, slug string) (*MatchStat
 		}
 		var bookID int64
 		var kind string
-		if b, k, err := m.MatchBookExt(ctx, it.Title, it.Author, it.ISBN); err == nil {
+		b, k, err := m.MatchBookExt(ctx, it.Title, it.Author, it.ISBN)
+		switch {
+		case err == nil:
 			bookID, kind = b.ID, k
 			st.Matched++
+		case errors.Is(err, store.ErrNotFound):
+			bookID, kind = 0, ""
+		default:
+			return st, err
 		}
 		if bookID != it.BookID || kind != it.MatchKind {
-			if _, err := s.db.ExecContext(ctx,
-				`UPDATE collection_items SET book_id = ?, match_kind = ? WHERE id = ?`,
-				bookID, kind, it.ID); err != nil {
-				return st, err
-			}
+			updates = append(updates, itemUpdate{id: it.ID, bookID: bookID, kind: kind})
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE collections SET matched_at = ? WHERE id = ?`,
-		time.Now().UTC().Format(time.RFC3339), c.ID)
-	return st, err
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return st, err
+	}
+	defer tx.Rollback()
+	for _, u := range updates {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE collection_items SET book_id = ?, match_kind = ? WHERE id = ?`,
+			u.bookID, u.kind, u.id); err != nil {
+			return st, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE collections SET matched_at = ? WHERE id = ?`,
+		time.Now().UTC().Format(time.RFC3339), c.ID); err != nil {
+		return st, err
+	}
+	return st, tx.Commit()
 }
 
 // MatchAll recomputes all collections.

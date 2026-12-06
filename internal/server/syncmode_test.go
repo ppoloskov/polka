@@ -303,8 +303,9 @@ func TestSyncModeOfflineAndOnline(t *testing.T) {
 	if code != 200 || string(data) != testFB2 || !strings.HasPrefix(hdr.Get("Content-Disposition"), "attachment") {
 		t.Errorf("cached download: %d %q %q", code, hdr.Get("Content-Disposition"), data[:20])
 	}
-	if _, _, hdr = statusOf(t, "GET", client.URL+"/Images/fb2/"+idStr+"?inline=1", ""); !strings.HasPrefix(hdr.Get("Content-Disposition"), "inline") {
-		t.Errorf("inline download: %q", hdr.Get("Content-Disposition"))
+	// ?inline=1 is restricted to PDF to prevent inline XML/XSS rendering on origin.
+	if _, _, hdr = statusOf(t, "GET", client.URL+"/Images/fb2/"+idStr+"?inline=1", ""); !strings.HasPrefix(hdr.Get("Content-Disposition"), "attachment") {
+		t.Errorf("inline fb2 download should remain attachment: %q", hdr.Get("Content-Disposition"))
 	}
 	if code, _, hdr = statusOf(t, "GET", client.URL+"/Images/covers/"+idStr, ""); code != 200 || !strings.HasPrefix(hdr.Get("Content-Type"), "image/") {
 		t.Errorf("cached cover: %d %q", code, hdr.Get("Content-Type"))

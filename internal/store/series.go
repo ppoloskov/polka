@@ -3,10 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
+
+	"github.com/vestigiumincaligne/polka/internal/db"
 )
 
-// seriesRefs keeps the legacy primary series first and removes duplicate names.
 func (b *BookInput) seriesRefs() []SeriesRef {
 	var refs []SeriesRef
 	if b.Series != "" {
@@ -42,23 +44,16 @@ func seriesTitles(refs []SeriesRef) string {
 }
 
 func (s *Store) BookSeries(ctx context.Context, bookID int64) ([]SeriesRef, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return db.QueryAll(ctx, s.readDB, `
 		SELECT s.id, s.title, bs.series_num
 		FROM book_series bs JOIN series s ON s.id = bs.series_id
-		WHERE bs.book_id = ? ORDER BY bs.position, s.id`, bookID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var refs []SeriesRef
-	for rows.Next() {
-		var ref SeriesRef
-		if err := rows.Scan(&ref.ID, &ref.Title, &ref.SeqNumber); err != nil {
-			return nil, err
-		}
-		refs = append(refs, ref)
-	}
-	return refs, rows.Err()
+		WHERE bs.book_id = ? ORDER BY bs.position, s.title`,
+		func(r *sql.Rows) (SeriesRef, error) {
+			var ref SeriesRef
+			return ref, r.Scan(&ref.ID, &ref.Title, &ref.SeqNumber)
+		}, bookID)
 }
 
 func addBookSeries(ctx context.Context, tx *sql.Tx, bookID int64, refs []SeriesRef) (bool, error) {
@@ -91,38 +86,37 @@ func addBookSeries(ctx context.Context, tx *sql.Tx, bookID int64, refs []SeriesR
 	return changed, nil
 }
 
-// AddBookSeries lazily supplements catalog metadata from an existing FB2 file.
-// Missing numbers never erase the sequence numbers already in the catalog.
 func (s *Store) AddBookSeries(ctx context.Context, bookID int64, refs []SeriesRef) error {
 	refs = (&BookInput{SeriesList: refs}).seriesRefs()
 	if len(refs) == 0 {
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	changed, err := addBookSeries(ctx, tx, bookID, refs)
-	if err != nil {
-		return err
-	}
-	if changed {
-		if _, err := tx.ExecContext(ctx, `
-            UPDATE books SET
-                series_id = coalesce(series_id, (SELECT series_id FROM book_series WHERE book_id = books.id ORDER BY position LIMIT 1)),
-                series_num = (SELECT series_num FROM book_series WHERE book_id = books.id
-                              AND (books.series_id IS NULL OR series_id = books.series_id) ORDER BY position LIMIT 1)
-            WHERE id = ?`, bookID); err != nil {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return db.WithTx(ctx, s.db, func(tx *sql.Tx) error {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM books WHERE id = ?`, bookID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		changed, err := addBookSeries(ctx, tx, bookID, refs)
+		if err != nil || !changed {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
+			UPDATE books SET
+				series_id = coalesce(series_id, (SELECT series_id FROM book_series WHERE book_id = books.id ORDER BY position LIMIT 1)),
+				series_num = nullif((SELECT series_num FROM book_series WHERE book_id = books.id
+					AND (books.series_id IS NULL OR series_id = books.series_id) ORDER BY position LIMIT 1), 0)
+			WHERE id = ?`, bookID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `
 			UPDATE book_search SET series = (
 				SELECT group_concat(s.title, ' ') FROM book_series bs JOIN series s ON s.id = bs.series_id
 				WHERE bs.book_id = ?
-			) WHERE rowid = ?`, bookID, bookID); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+			) WHERE rowid = ?`, bookID, bookID)
+		return err
+	})
 }

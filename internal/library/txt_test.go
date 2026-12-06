@@ -46,5 +46,27 @@ func TestParseTXTChunks(t *testing.T) {
 	if len(text.Chapters) < 2 {
 		t.Errorf("long text must split: chapters = %d", len(text.Chapters))
 	}
+}
 
+func TestParseTXTUTF8BoundaryAndCR(t *testing.T) {
+	old := txtMaxSize
+	txtMaxSize = 7 // "П"(2) + "р"(2) + "и"(2) + first byte of "в"(2) = 7 bytes
+	t.Cleanup(func() { txtMaxSize = old })
+
+	text, err := ParseTXT(strings.NewReader("Привет"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := text.Chapters[0].HTML; got != "<p>При</p>" {
+		t.Errorf("boundary split decoded as %q, want <p>При</p>", got)
+	}
+
+	txtMaxSize = old
+	cr, err := ParseTXT(strings.NewReader("Первая\r\rВторая\r\n\r\nТретья"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cr.Chapters[0].HTML, "<p>Первая</p><p>Вторая</p><p>Третья</p>") {
+		t.Errorf("CR normalization: %s", cr.Chapters[0].HTML)
+	}
 }

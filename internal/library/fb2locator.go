@@ -73,6 +73,7 @@ type fb2Frame struct {
 	counts     map[string]int
 	children   int
 	block      bool
+	container  bool
 	unsafeText bool
 }
 
@@ -108,7 +109,8 @@ func (s *fb2Tokens) Token() (xml.Token, error) {
 		// FB2's inline elements allow an initial whitespace text node; block
 		// elements discard it, as ldomElementWriter::onText does in crengine.
 		inline := strings.Contains("|emphasis|strong|strikethrough|sub|sup|code|a|style|", "|"+v.Name.Local+"|")
-		s.stack = append(s.stack, fb2Frame{path: path, counts: map[string]int{}, block: !inline})
+		container := strings.Contains("|body|section|epigraph|cite|poem|stanza|annotation|", "|"+v.Name.Local+"|")
+		s.stack = append(s.stack, fb2Frame{path: path, counts: map[string]int{}, block: !inline, container: container})
 
 	case xml.EndElement:
 		if len(s.stack) > 0 {
@@ -120,7 +122,7 @@ func (s *fb2Tokens) Token() (xml.Token, error) {
 		}
 		p := &s.stack[len(s.stack)-1]
 		text := normalizeFB2RawText(raw)
-		if p.block && p.children == 0 && strings.Trim(text, " ") == "" {
+		if (p.container || (p.block && p.children == 0)) && strings.Trim(text, " ") == "" {
 			return xml.CharData(nil), nil
 		}
 		p.counts["text()"]++
@@ -140,6 +142,22 @@ func (s *fb2Tokens) Token() (xml.Token, error) {
 	return t, nil
 }
 
+func findEntityEnd(raw string) int {
+	for i := 1; i < len(raw) && i <= 32; i++ {
+		b := raw[i]
+		if b == ';' {
+			if i == 1 {
+				return -1
+			}
+			return i
+		}
+		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '#') {
+			return -1
+		}
+	}
+	return -1
+}
+
 func normalizeFB2RawText(raw string) string {
 	cdata := strings.HasPrefix(raw, "<![CDATA[")
 	if cdata {
@@ -149,7 +167,7 @@ func normalizeFB2RawText(raw string) string {
 	space := false
 	for len(raw) > 0 {
 		if raw[0] == '&' && !cdata {
-			if end := strings.IndexByte(raw, ';'); end >= 0 {
+			if end := findEntityEnd(raw); end > 0 {
 				entity := raw[:end+1]
 				decoded := stdhtml.UnescapeString(entity)
 				if decoded != entity {
@@ -217,8 +235,11 @@ func (b *FB2Text) indexFB2Anchors() {
 		if err != nil {
 			continue
 		}
-		var walk func(*html.Node)
-		walk = func(n *html.Node) {
+		var walk func(*html.Node, int)
+		walk = func(n *html.Node, depth int) {
+			if depth > maxDepth {
+				return
+			}
 			for _, a := range n.Attr {
 				if a.Key == "data-fb2-path" {
 					length := 0
@@ -234,10 +255,10 @@ func (b *FB2Text) indexFB2Anchors() {
 				}
 			}
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				walk(c)
+				walk(c, depth+1)
 			}
 		}
-		walk(doc)
+		walk(doc, 0)
 	}
 }
 

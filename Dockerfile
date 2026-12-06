@@ -3,7 +3,7 @@
 # Run:   docker run -p 12791:12791 -v polka-data:/data -v /path/to/books:/books polka
 
 # --- Frontend ---
-FROM node:22-alpine AS web
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -11,19 +11,24 @@ COPY web/ ./
 RUN npm run build
 
 # --- Server (pure Go, no CGO) ---
-FROM golang:1.26-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=web /src/web/dist ./web/dist
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 ARG VERSION=docker
+ARG VCS_REF=""
 # -tags nodynamic: decode JPEG XL covers via the pure-Go wazero backend
 # (no purego/CGO), so the build stays CGO-free across all targets.
-RUN CGO_ENABLED=0 go build -trimpath -tags nodynamic -ldflags "-s -w -X main.version=${VERSION}" -o /polka ./cmd/polka
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -tags nodynamic -ldflags "-s -w -X main.version=${VERSION}" -o /polka ./cmd/polka
 
 # --- Runtime ---
 FROM alpine:3.21
+LABEL org.opencontainers.image.source="https://github.com/ppoloskov/polka"
 RUN adduser -D -H polka && mkdir -p /data /books && chown polka /data /books
 COPY --from=build /polka /usr/local/bin/polka
 USER polka

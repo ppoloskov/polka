@@ -1,5 +1,6 @@
 import { t } from "../i18n";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import BookCard from "../components/BookCard";
 import Shelf from "../components/Shelf";
@@ -11,7 +12,7 @@ import {
   fetchSearchStats,
   fetchSearchTitles,
 } from "../api/fetchBooks";
-import "./SearchPage.css";
+import { safeStorage } from "../utils/safeStorage";
 
 const SCOPES = () => [
   { id: "bookTitles", label: t("scope.titles"), statKey: "bookTitles" },
@@ -20,67 +21,62 @@ const SCOPES = () => [
   { id: "genres", label: t("scope.genres"), statKey: "genres" },
 ];
 
+const LOADER_BY_SCOPE = {
+  bookTitles: fetchSearchTitles,
+  authors: fetchSearchAuthors,
+  bookSeries: fetchSearchSeries,
+  genres: fetchSearchGenres,
+};
+
 const SearchPage = ({ config }) => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const query = searchParams.get("q") ?? "";
-  const scope = searchParams.get("scope") ?? "bookTitles";
+  const rawScope = searchParams.get("scope") ?? "bookTitles";
+  const scope = Object.hasOwn(LOADER_BY_SCOPE, rawScope) ? rawScope : "bookTitles";
   const groupId = searchParams.get("group") ?? null;
 
-  const [stats, setStats] = useState(null);
-  const [results, setResults] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [listView, setListView] = useState(
+    () => safeStorage.getItem("polka-book-list-view") === "list"
+  );
+  const setView = (list) => {
+    setListView(list);
+    safeStorage.setItem("polka-book-list-view", list ? "list" : "grid");
+  };
 
   const enabled = query.trim().length >= 3 || Boolean(groupId);
 
-  useEffect(() => {
-    if (!enabled) {
-      setResults([]);
-      setStats(null);
-      return undefined;
-    }
-    let cancelled = false;
-    setLoading(true);
-    const params = { search: query, selectedGroupID: groupId };
+  const statsQuery = useQuery({
+    queryKey: ["searchStats", query, groupId],
+    queryFn: ({ signal }) =>
+      fetchSearchStats({ search: query, selectedGroupID: groupId, signal }),
+    enabled,
+  });
 
-    fetchSearchStats(params).then((res) => !cancelled && setStats(res?.searchStats ?? null));
+  const resultsQuery = useQuery({
+    queryKey: ["searchResults", scope, query, groupId],
+    queryFn: ({ signal }) =>
+      LOADER_BY_SCOPE[scope]({ search: query, selectedGroupID: groupId, signal }),
+    enabled,
+  });
 
-    const loaderByScope = {
-      bookTitles: fetchSearchTitles,
-      authors: fetchSearchAuthors,
-      bookSeries: fetchSearchSeries,
-      genres: fetchSearchGenres,
-    };
+  const catalogQuery = useQuery({
+    queryKey: ["catalogShelves"],
+    queryFn: ({ signal }) => fetchCatalogShelves({ signal }),
+    enabled: !enabled,
+  });
 
-    (loaderByScope[scope] ?? fetchSearchTitles)(params)
-      .then((res) => {
-        if (cancelled) return;
-        setResults(res?.titlesList ?? res?.authorsList ?? res?.seriesList ?? res?.genresList ?? []);
-      })
-      .finally(() => !cancelled && setLoading(false));
+  const stats = enabled ? (statsQuery.data?.searchStats ?? null) : null;
+  const res = resultsQuery.data;
+  const results = enabled
+    ? (res?.titlesList ?? res?.authorsList ?? res?.seriesList ?? res?.genresList ?? [])
+    : [];
+  const loading = enabled && resultsQuery.isPending;
+  const searchError = enabled && resultsQuery.isError;
 
-    return () => {
-      cancelled = true;
-    };
-  }, [query, scope, groupId, enabled]);
-
-  // Catalog with no query and no group — show random shelves by genre.
-  const [catalogShelves, setCatalogShelves] = useState([]);
-  const [catalogLoading, setCatalogLoading] = useState(false);
-
-  useEffect(() => {
-    if (enabled) return undefined;
-    let cancelled = false;
-    setCatalogLoading(true);
-    fetchCatalogShelves()
-      .then((res) => !cancelled && setCatalogShelves(res?.shelves ?? []))
-      .catch(() => !cancelled && setCatalogShelves([]))
-      .finally(() => !cancelled && setCatalogLoading(false));
-    return () => {
-      cancelled = true;
-    };
-  }, [enabled]);
+  const catalogShelves = !enabled ? (catalogQuery.data?.shelves ?? []) : [];
+  const catalogLoading = !enabled && catalogQuery.isPending;
 
   const setScope = (next) => {
     const params = new URLSearchParams(searchParams);
@@ -100,7 +96,9 @@ const SearchPage = ({ config }) => {
 
   const headline = useMemo(() => {
     if (groupId && config?.groups) {
-      const grp = config.groups.find((g) => String(g.GroupID) === String(groupId));
+      const grp = config.groups.find(
+        (g) => String(g.GroupID) === String(groupId)
+      );
       if (grp) return t("search.group", { name: grp.Title });
     }
     if (query) return t("search.headline", { q: query });
@@ -111,11 +109,7 @@ const SearchPage = ({ config }) => {
     <div className="container search-page">
       <header className="search-page__header">
         <h1>{headline}</h1>
-        {!enabled && (
-          <p className="search-page__hint">
-            {t("search.hint")}
-          </p>
-        )}
+        {!enabled && <p className="search-page__hint">{t("search.hint")}</p>}
       </header>
 
       {config?.groups?.length ? (
@@ -137,7 +131,9 @@ const SearchPage = ({ config }) => {
               onClick={() => setGroup(g.GroupID)}
             >
               {g.Title}
-              <span className="search-page__group-count">{g.numberOfBooks}</span>
+              <span className="search-page__group-count">
+                {g.numberOfBooks}
+              </span>
             </button>
           ))}
         </div>
@@ -146,7 +142,9 @@ const SearchPage = ({ config }) => {
       {!enabled && (
         <div className="search-page__catalog">
           {catalogLoading && (
-            <div className="search-page__loader">{t("search.loadingShelves")}</div>
+            <div className="search-page__loader">
+              {t("search.loadingShelves")}
+            </div>
           )}
           {!catalogLoading && catalogShelves.length === 0 && (
             <div className="search-page__empty">{t("search.noShelves")}</div>
@@ -181,27 +179,59 @@ const SearchPage = ({ config }) => {
             >
               {s.label}
               {stats && (
-                <span className="search-page__scope-count">{stats[s.statKey] ?? 0}</span>
+                <span className="search-page__scope-count">
+                  {stats[s.statKey] ?? 0}
+                </span>
               )}
             </button>
           ))}
         </div>
       )}
 
-      {enabled && loading && <div className="search-page__loader">{t("loading")}</div>}
-
-      {enabled && !loading && scope === "bookTitles" && (
-        <div className="search-page__grid">
-          {results.map((book) => (
-            <BookCard key={book.BookID} book={book} />
-          ))}
-          {results.length === 0 && (
-            <div className="search-page__empty">{t("search.noBooks")}</div>
-          )}
-        </div>
+      {enabled && loading && (
+        <div className="search-page__loader">{t("loading")}</div>
       )}
 
-      {enabled && !loading && scope === "authors" && (
+      {enabled && !loading && searchError && (
+        <div className="search-page__empty">{t("search.loadError")}</div>
+      )}
+
+      {enabled && !loading && !searchError && scope === "bookTitles" && (
+        <>
+          <div
+            className="booklist-page__views"
+            role="group"
+            aria-label={t("booklist.view")}
+          >
+            <button
+              type="button"
+              className={`btn ${!listView ? "btn-primary" : "btn-ghost"}`}
+              onClick={() => setView(false)}
+            >
+              {t("booklist.grid")}
+            </button>
+            <button
+              type="button"
+              className={`btn ${listView ? "btn-primary" : "btn-ghost"}`}
+              onClick={() => setView(true)}
+            >
+              {t("booklist.list")}
+            </button>
+          </div>
+          <div
+            className={`search-page__grid ${listView ? "search-page__grid--list" : ""}`}
+          >
+            {results.map((book) => (
+              <BookCard key={book.BookID} book={book} size={listView ? "sm" : "md"} />
+            ))}
+            {results.length === 0 && (
+              <div className="search-page__empty">{t("search.noBooks")}</div>
+            )}
+          </div>
+        </>
+      )}
+
+      {enabled && !loading && !searchError && scope === "authors" && (
         <ul className="search-page__list">
           {results.map((a) => (
             <li key={a.AuthorID}>
@@ -221,7 +251,7 @@ const SearchPage = ({ config }) => {
         </ul>
       )}
 
-      {enabled && !loading && scope === "genres" && (
+      {enabled && !loading && !searchError && scope === "genres" && (
         <ul className="search-page__list">
           {results.map((g) => (
             <li key={g.GenreCode}>
@@ -241,7 +271,7 @@ const SearchPage = ({ config }) => {
         </ul>
       )}
 
-      {enabled && !loading && scope === "bookSeries" && (
+      {enabled && !loading && !searchError && scope === "bookSeries" && (
         <ul className="search-page__list">
           {results.map((s) => (
             <li key={s.SeriesID}>

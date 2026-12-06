@@ -148,7 +148,7 @@ func (c *fb2Converter) parseMainBody(dec *xml.Decoder, res *FB2Text) error {
 					return err
 				}
 			default:
-				if err := c.convertElement(dec, t, &preface); err != nil {
+				if err := c.convertElement(dec, t, &preface, 0); err != nil {
 					return err
 				}
 			}
@@ -190,13 +190,13 @@ func (c *fb2Converter) convertSectionSplit(dec *xml.Decoder) (string, string, []
 					own.WriteString("<h3>" + c.titleHTML + "</h3>")
 				}
 			case "section":
-				subTitle, subHTML, err := c.convertSection(dec)
+				subTitle, subHTML, err := c.convertSection(dec, 0)
 				if err != nil {
 					return "", "", nil, err
 				}
 				subs = append(subs, FB2Chapter{Title: subTitle, HTML: subHTML, TitleHTML: c.sectionTitleHTML})
 			default:
-				if err := c.convertElement(dec, t, &own); err != nil {
+				if err := c.convertElement(dec, t, &own, 0); err != nil {
 					return "", "", nil, err
 				}
 			}
@@ -219,7 +219,7 @@ func (c *fb2Converter) parseNotesBody(dec *xml.Decoder, res *FB2Text) error {
 		case xml.StartElement:
 			if t.Name.Local == "section" {
 				id := attrValue(t, "id")
-				title, html, err := c.convertSection(dec)
+				title, html, err := c.convertSection(dec, 0)
 				if err != nil {
 					return err
 				}
@@ -240,7 +240,10 @@ func (c *fb2Converter) parseNotesBody(dec *xml.Decoder, res *FB2Text) error {
 
 // convertSection reads a section to its end; returns the title (as text)
 // and the content HTML. Nested sections are merged in with subheadings.
-func (c *fb2Converter) convertSection(dec *xml.Decoder) (string, string, error) {
+func (c *fb2Converter) convertSection(dec *xml.Decoder, depth int) (string, string, error) {
+	if depth > maxDepth {
+		return "", "", dec.Skip()
+	}
 	var title string
 	var titleHTML string
 	var sb strings.Builder
@@ -264,7 +267,7 @@ func (c *fb2Converter) convertSection(dec *xml.Decoder) (string, string, error) 
 					sb.WriteString("<h3>" + c.titleHTML + "</h3>")
 				}
 			case "section":
-				subTitle, subHTML, err := c.convertSection(dec)
+				subTitle, subHTML, err := c.convertSection(dec, depth+1)
 				if err != nil {
 					return "", "", err
 				}
@@ -273,7 +276,7 @@ func (c *fb2Converter) convertSection(dec *xml.Decoder) (string, string, error) 
 				}
 				sb.WriteString(subHTML)
 			default:
-				if err := c.convertElement(dec, t, &sb); err != nil {
+				if err := c.convertElement(dec, t, &sb, depth+1); err != nil {
 					return "", "", err
 				}
 			}
@@ -346,7 +349,10 @@ var classTags = map[string][2]string{
 }
 
 // convertElement writes the HTML of element start (and its whole subtree) to sb.
-func (c *fb2Converter) convertElement(dec *xml.Decoder, start xml.StartElement, sb *strings.Builder) error {
+func (c *fb2Converter) convertElement(dec *xml.Decoder, start xml.StartElement, sb *strings.Builder, depth int) error {
+	if depth > maxDepth {
+		return dec.Skip()
+	}
 	name := start.Name.Local
 	switch name {
 	case "empty-line":
@@ -372,8 +378,8 @@ func (c *fb2Converter) convertElement(dec *xml.Decoder, start xml.StartElement, 
 		case isNote:
 			fmt.Fprintf(sb, `<sup class="fb2-note-ref"><a data-note="%s">%s</a></sup>`,
 				html.EscapeString(noteID), c.titleHTML)
-		case strings.HasPrefix(href, "http"):
-			fmt.Fprintf(sb, `<a href="%s" target="_blank" rel="noopener">%s</a>`,
+		case strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://"):
+			fmt.Fprintf(sb, `<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>`,
 				html.EscapeString(href), c.titleHTML)
 		default:
 			sb.WriteString(c.titleHTML)
@@ -382,7 +388,7 @@ func (c *fb2Converter) convertElement(dec *xml.Decoder, start xml.StartElement, 
 
 	case "v": // verse line
 		sb.WriteString(`<p class="fb2-verse">`)
-		if err := c.convertChildren(dec, sb); err != nil {
+		if err := c.convertChildren(dec, sb, depth+1); err != nil {
 			return err
 		}
 		sb.WriteString("</p>")
@@ -399,7 +405,7 @@ func (c *fb2Converter) convertElement(dec *xml.Decoder, start xml.StartElement, 
 
 	if pair, ok := classTags[name]; ok {
 		fmt.Fprintf(sb, `<%s class="%s">`, pair[0], pair[1])
-		if err := c.convertChildren(dec, sb); err != nil {
+		if err := c.convertChildren(dec, sb, depth+1); err != nil {
 			return err
 		}
 		fmt.Fprintf(sb, "</%s>", pair[0])
@@ -407,18 +413,18 @@ func (c *fb2Converter) convertElement(dec *xml.Decoder, start xml.StartElement, 
 	}
 	if tag, ok := textTags[name]; ok {
 		sb.WriteString("<" + tag + ">")
-		if err := c.convertChildren(dec, sb); err != nil {
+		if err := c.convertChildren(dec, sb, depth+1); err != nil {
 			return err
 		}
 		sb.WriteString("</" + tag + ">")
 		return nil
 	}
 	// Unknown element: unwrap its content with no wrapper.
-	return c.convertChildren(dec, sb)
+	return c.convertChildren(dec, sb, depth+1)
 }
 
 // convertChildren processes the current element's subtree until its end.
-func (c *fb2Converter) convertChildren(dec *xml.Decoder, sb *strings.Builder) error {
+func (c *fb2Converter) convertChildren(dec *xml.Decoder, sb *strings.Builder, depth int) error {
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -426,7 +432,7 @@ func (c *fb2Converter) convertChildren(dec *xml.Decoder, sb *strings.Builder) er
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			if err := c.convertElement(dec, t, sb); err != nil {
+			if err := c.convertElement(dec, t, sb, depth); err != nil {
 				return err
 			}
 		case xml.EndElement:
@@ -514,6 +520,9 @@ func ExtractBinary(r io.Reader, id string) ([]byte, string, error) {
 		data, err := decodeBase64(b64)
 		if err != nil {
 			return nil, "", err
+		}
+		if int64(len(data)) > maxBinaryBytes {
+			return nil, "", fmt.Errorf("binary size exceeds limit of %d bytes", maxBinaryBytes)
 		}
 		return data, ctype, nil
 	}

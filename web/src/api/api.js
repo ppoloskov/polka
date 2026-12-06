@@ -1,15 +1,16 @@
-// API client for the new UI. The base URL comes from a build-time
+// API client for the UI. The base URL comes from a build-time
 // environment variable (VITE_API_URL), which lets you run `npm run dev`
-// alongside the C++ server without touching the sources.
+// alongside the server without touching the sources.
 //
 //   .env.local   →   VITE_API_URL=http://192.168.3.31:12791/
 //
-// In production builds (when the frontend is embedded into qrc and served
-// by the server itself) baseUrl stays empty and all requests go to the same origin.
+// In production builds baseUrl stays empty and all requests go to the same origin.
+
+import { getLang } from "../i18n";
 
 const baseUrl = import.meta.env.VITE_API_URL ?? "";
 
-const buildUrl = (path) => {
+export const buildUrl = (path) => {
   if (!path) return baseUrl || "/";
   if (/^https?:/i.test(path)) return path;
   if (baseUrl.endsWith("/") && path.startsWith("/")) return baseUrl + path.slice(1);
@@ -23,40 +24,89 @@ const coverVersion = (value) => {
   return (hash >>> 0).toString(36);
 };
 
-import { getLang } from "../i18n";
+let onUnauthorized = null;
 
-const request = async (path, init = {}) => {
+export const setUnauthorizedHandler = (fn) => {
+  onUnauthorized = typeof fn === "function" ? fn : null;
+};
+
+const isAuthCheckPath = (path) => {
+  const raw = String(path ?? "").split(/[?#]/)[0];
+  let pathname = raw;
+  if (/^https?:/i.test(raw)) {
+    try {
+      pathname = new URL(raw).pathname;
+    } catch {
+      pathname = raw;
+    }
+  }
+  const clean = pathname.replace(/^\/+/, "");
+  return clean === "auth/login" || clean === "auth/me";
+};
+
+export const apiFetch = async (
+  path,
+  { method = "GET", json, body, signal, headers, raw = false } = {}
+) => {
+  const mergedHeaders = {
+    "X-Polka-Lang": getLang(),
+    ...(json !== undefined ? { "Content-Type": "application/json" } : {}),
+    ...(headers ?? {}),
+  };
+
   const res = await fetch(buildUrl(path), {
+    method,
     credentials: "include",
-    headers: { "X-Polka-Lang": getLang(), ...(init.headers ?? {}) },
-    ...init,
+    headers: mergedHeaders,
+    body: json !== undefined ? JSON.stringify(json) : body,
+    signal,
   });
+
+  if (res.status === 401 && !isAuthCheckPath(path)) {
+    onUnauthorized?.();
+  }
+
   if (!res.ok) {
-    const err = new Error(`Request failed: ${res.status} ${path}`);
+    const text = typeof res.text === "function" ? await res.text().catch(() => "") : "";
+    const err = new Error(text.trim() || `Request failed: ${res.status} ${path}`);
     err.status = res.status;
     throw err;
   }
-  return res;
+
+  if (raw) return res;
+  if (res.status === 204 || res.headers?.get?.("content-length") === "0") return null;
+  return res.json();
+};
+
+export const getJson = (path, { signal, headers } = {}) =>
+  apiFetch(path, { method: "GET", signal, headers });
+
+export const postJson = (path, json, { signal, headers } = {}) =>
+  apiFetch(path, { method: "POST", json, signal, headers });
+
+export const deleteJson = (path, { signal, headers } = {}) =>
+  apiFetch(path, { method: "DELETE", signal, headers });
+
+export const getText = async (path, { signal, headers } = {}) => {
+  const res = await apiFetch(path, { method: "GET", signal, headers, raw: true });
+  return res.text();
+};
+
+export const getBlob = async (path, { signal, headers } = {}) => {
+  const res = await apiFetch(path, { method: "GET", signal, headers, raw: true });
+  return res.blob();
 };
 
 export const api = {
   baseUrl,
   buildUrl,
-
-  async getJson(path) {
-    const res = await request(path);
-    return res.json();
-  },
-
-  async getBlob(path) {
-    const res = await request(path);
-    return res.blob();
-  },
-
-  async getText(path) {
-    const res = await request(path);
-    return res.text();
-  },
+  apiFetch,
+  setUnauthorizedHandler,
+  getJson,
+  postJson,
+  deleteJson,
+  getBlob,
+  getText,
 
   coverUrl(bookId, version = "") {
     const suffix = version ? `?v=${coverVersion(version)}` : "";

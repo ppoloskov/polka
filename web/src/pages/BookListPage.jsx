@@ -1,10 +1,11 @@
 import { t } from "../i18n";
 import { useEffect, useState } from "react";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import BookCard from "../components/BookCard";
 import { fetchAuthorBooks, fetchSeriesBooks, fetchShelfBooks } from "../api/fetchBooks";
 import { exportUrl } from "../api/manage";
-import "./BookListPage.css";
+import { safeStorage } from "../utils/safeStorage";
 
 const FETCHERS = {
   author: fetchAuthorBooks,
@@ -29,39 +30,49 @@ const BookListPage = ({ kind }) => {
   const fetcher = FETCHERS[kind];
   const label = KIND_LABEL()[kind];
 
-  const [books, setBooks] = useState([]);
-  const [resolvedTitle, setResolvedTitle] = useState("");
-  const [hasMore, setHasMore] = useState(false);
-  const [nextOffset, setNextOffset] = useState(0);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [listView, setListView] = useState(
+    () => safeStorage.getItem("polka-book-list-view") === "list"
+  );
+  const [groupSeries, setGroupSeries] = useState(true);
+  const [language, setLanguage] = useState("");
 
   useEffect(() => {
-    if (!id) return undefined;
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    setResolvedTitle("");
-    setHasMore(false);
-    setNextOffset(0);
-    const params = kind === "shelf" ? { shelfId: id } : { selectedItemID: id };
-    fetcher(params)
-      .then((res) => {
-        if (cancelled) return;
-        setBooks(res?.titlesList ?? []);
-        setResolvedTitle(res?.title ?? "");
-        if (kind === "shelf") {
-          setHasMore(Boolean(res?.hasMore));
-          setNextOffset(Number(res?.nextOffset ?? (res?.titlesList?.length ?? 0)));
-        }
-      })
-      .catch((err) => !cancelled && setError(err))
-      .finally(() => !cancelled && setLoading(false));
-    return () => {
-      cancelled = true;
-    };
-  }, [id, kind]);
+    setLanguage("");
+  }, [kind, id]);
+
+  const setView = (list) => {
+    setListView(list);
+    safeStorage.setItem("polka-book-list-view", list ? "list" : "grid");
+  };
+
+  const shelfQuery = useInfiniteQuery({
+    queryKey: ["bookList", "shelf", id],
+    queryFn: ({ pageParam = 0, signal }) =>
+      fetchShelfBooks({ shelfId: id, offset: pageParam, signal }),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) =>
+      lastPage?.hasMore ? Number(lastPage.nextOffset ?? 0) : undefined,
+    enabled: Boolean(id) && kind === "shelf",
+  });
+
+  const itemQuery = useQuery({
+    queryKey: ["bookList", kind, id],
+    queryFn: ({ signal }) => fetcher({ selectedItemID: id, signal }),
+    enabled: Boolean(id) && kind !== "shelf" && Boolean(fetcher),
+  });
+
+  const books =
+    kind === "shelf"
+      ? (shelfQuery.data?.pages.flatMap((p) => p?.titlesList ?? []) ?? [])
+      : (itemQuery.data?.titlesList ?? []);
+  const resolvedTitle =
+    kind === "shelf"
+      ? (shelfQuery.data?.pages?.[0]?.title ?? "")
+      : (itemQuery.data?.title ?? "");
+  const loading = kind === "shelf" ? shelfQuery.isPending : itemQuery.isPending;
+  const error = kind === "shelf" ? shelfQuery.error : itemQuery.error;
+  const hasMore = kind === "shelf" ? Boolean(shelfQuery.hasNextPage) : false;
+  const loadingMore = kind === "shelf" ? shelfQuery.isFetchingNextPage : false;
 
   const sortedBooks =
     kind === "series"
@@ -75,17 +86,29 @@ const BookListPage = ({ kind }) => {
         })
       : books;
 
+  const languages = [...new Set(books.map((book) => book.Lang).filter(Boolean))].sort();
+  const visibleBooks =
+    kind === "author" && language
+      ? sortedBooks.filter((book) => book.Lang === language)
+      : sortedBooks;
+
+  const groupedBooks =
+    kind === "author" && groupSeries
+      ? visibleBooks.reduce((groups, book) => {
+          const key = book.SeriesTitle || t("booklist.noSeries");
+          let list = groups.get(key);
+          if (!list) {
+            list = [];
+            groups.set(key, list);
+          }
+          list.push(book);
+          return groups;
+        }, new Map())
+      : null;
+
   const loadMore = () => {
     if (kind !== "shelf" || loadingMore || !hasMore) return;
-    setLoadingMore(true);
-    fetchShelfBooks({ shelfId: id, offset: nextOffset })
-      .then((res) => {
-        const chunk = res?.titlesList ?? [];
-        setBooks((prev) => [...prev, ...chunk]);
-        setHasMore(Boolean(res?.hasMore));
-        setNextOffset(Number(res?.nextOffset ?? (nextOffset + chunk.length)));
-      })
-      .finally(() => setLoadingMore(false));
+    shelfQuery.fetchNextPage();
   };
 
   return (
@@ -99,11 +122,11 @@ const BookListPage = ({ kind }) => {
         <h1 className="booklist-page__title">{passedTitle || resolvedTitle || label}</h1>
         {!loading && books.length > 0 && (
           <p className="booklist-page__count">
-            {t("books.count", { n: books.length })}
-            {books.length <= 500 && (
+            {t("books.count", { n: visibleBooks.length })}
+            {visibleBooks.length > 0 && visibleBooks.length <= 500 && (
               <>
                 {" · "}
-                <a className="root-footer__link" href={exportUrl(books.map((b) => b.BookID))}>
+                <a className="root-footer__link" href={exportUrl(visibleBooks.map((b) => b.BookID))}>
                   {t("downloadAll")}
                 </a>
               </>
@@ -112,13 +135,57 @@ const BookListPage = ({ kind }) => {
         )}
       </header>
 
+      {!loading && !error && books.length > 0 && (
+        <div className="booklist-page__controls">
+          <div className="booklist-page__views" role="group" aria-label={t("booklist.view")}>
+            <button
+              type="button"
+              className={`btn ${!listView ? "btn-primary" : "btn-ghost"}`}
+              onClick={() => setView(false)}
+            >
+              {t("booklist.grid")}
+            </button>
+            <button
+              type="button"
+              className={`btn ${listView ? "btn-primary" : "btn-ghost"}`}
+              onClick={() => setView(true)}
+            >
+              {t("booklist.list")}
+            </button>
+          </div>
+          {kind === "author" && (
+            <>
+              <label>
+                {t("booklist.language")}{" "}
+                <select value={language} onChange={(event) => setLanguage(event.target.value)}>
+                  <option value="">{t("booklist.allLanguages")}</option>
+                  {languages.map((lang) => (
+                    <option key={lang} value={lang}>
+                      {lang}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={groupSeries}
+                  onChange={(event) => setGroupSeries(event.target.checked)}
+                />{" "}
+                {t("booklist.groupSeries")}
+              </label>
+            </>
+          )}
+        </div>
+      )}
+
       {loading && <div className="booklist-page__loader">{t("loading")}</div>}
 
       {error && !loading && (
         <div className="booklist-page__error">{t("lists.loadFail")}</div>
       )}
 
-      {!loading && !error && books.length === 0 && (
+      {!loading && !error && visibleBooks.length === 0 && (
         <div className="booklist-page__error">
           {t("search.noBooks")}{" "}
           <Link to="/" className="root-footer__link">
@@ -127,16 +194,34 @@ const BookListPage = ({ kind }) => {
         </div>
       )}
 
-      {!loading && books.length > 0 && (
+      {!loading && !error && visibleBooks.length > 0 && (
         <>
-          <div className="booklist-page__grid">
-            {sortedBooks.map((book) => (
-              <BookCard key={book.BookID} book={book} />
-            ))}
-          </div>
+          {groupedBooks ? (
+            Array.from(groupedBooks.entries()).map(([group, items]) => (
+              <section className="booklist-page__group" key={group}>
+                <h2>{group}</h2>
+                <div className={`booklist-page__grid ${listView ? "booklist-page__grid--list" : ""}`}>
+                  {items.map((book) => (
+                    <BookCard key={book.BookID} book={book} size={listView ? "sm" : "md"} />
+                  ))}
+                </div>
+              </section>
+            ))
+          ) : (
+            <div className={`booklist-page__grid ${listView ? "booklist-page__grid--list" : ""}`}>
+              {visibleBooks.map((book) => (
+                <BookCard key={book.BookID} book={book} size={listView ? "sm" : "md"} />
+              ))}
+            </div>
+          )}
           {kind === "shelf" && hasMore && (
             <div style={{ display: "flex", justifyContent: "center", marginTop: 20 }}>
-              <button type="button" className="btn btn-primary" onClick={loadMore} disabled={loadingMore}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={loadMore}
+                disabled={loadingMore}
+              >
                 {loadingMore ? t("loading") : t("lists.more")}
               </button>
             </div>

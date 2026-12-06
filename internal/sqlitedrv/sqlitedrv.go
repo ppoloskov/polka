@@ -1,7 +1,5 @@
-// Package sqlitedrv selects the SQLite driver per platform:
-// pure Go (modernc) everywhere, the CGO mattn driver on Android:
-// modernc/libc uses raw system calls (lstat and others)
-// that Android forbids via seccomp.
+// Package sqlitedrv opens SQLite databases using the pure-Go modernc.org/sqlite
+// driver with consistent pragma options.
 package sqlitedrv
 
 import "database/sql"
@@ -12,6 +10,7 @@ type Options struct {
 	SyncNormal  bool
 	BusyTimeout int // milliseconds
 	ForeignKeys bool
+	QueryOnly   bool
 }
 
 // Open opens the database with the settings, translating them into the driver's syntax.

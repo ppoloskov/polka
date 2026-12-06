@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -20,10 +21,13 @@ func bookJSON(b store.Book) map[string]any {
 		"BookID":       b.ID,
 		"Title":        b.Title,
 		"AuthorsNames": b.AuthorNames,
+		"AuthorIDs":    b.AuthorIDs,
+		"Authors":      b.Authors,
 		"SeriesTitle":  b.SeriesTitle,
 		"SeqNumber":    b.SeqNumber,
 		"Year":         b.Year,
 		"LibRate":      b.LibRate,
+		"Lang":         b.Lang,
 	}
 }
 
@@ -50,6 +54,9 @@ func shelvesJSON(shelves []store.Shelf) []map[string]any {
 
 func intParam(r *http.Request, name string, def int) int {
 	if v, err := strconv.Atoi(r.URL.Query().Get(name)); err == nil && v > 0 {
+		if v > 500 {
+			return 500
+		}
 		return v
 	}
 	return def
@@ -431,18 +438,24 @@ func (s *Server) handleCover(w http.ResponseWriter, r *http.Request) {
 	if f == nil {
 		return
 	}
-	data, mime, err := s.lib.Cover(f.ID, f.Folder, f.File, f.Ext)
+	data, _, err := s.lib.Cover(f.ID, f.Folder, f.File, f.Ext)
 	if err != nil {
 		s.log.Info("no cover", "book", f.ID, "folder", f.Folder, "file", f.File, "error", err)
 		s.apiError(w, err)
 		return
 	}
-	if mime == "" {
-		mime = "image/jpeg"
+	serveSafeImage(w, r, data, "private, no-cache, must-revalidate")
+}
+
+func formatDisposition(disp, filename string) string {
+	clean := strings.NewReplacer("\r", "", "\n", "", "/", "_", "\\", "_").Replace(filename)
+	if clean == "" {
+		clean = "book"
 	}
-	w.Header().Set("Content-Type", mime)
-	w.Header().Set("Cache-Control", "private, no-cache, must-revalidate")
-	w.Write(data)
+	if v := mime.FormatMediaType(disp, map[string]string{"filename": clean}); v != "" {
+		return v
+	}
+	return disp
 }
 
 func (s *Server) handleBookDownload(w http.ResponseWriter, r *http.Request) {
@@ -458,16 +471,15 @@ func (s *Server) handleBookDownload(w http.ResponseWriter, r *http.Request) {
 	defer rc.Close()
 
 	disposition := "attachment"
-	if r.URL.Query().Get("inline") == "1" {
-		disposition = "inline" // view in browser (PDF etc.)
+	// Only PDF is allowed inline (for pdf.js); serving XML/FB2 inline risks active XML rendering.
+	if r.URL.Query().Get("inline") == "1" && strings.EqualFold(f.Ext, "pdf") {
+		disposition = "inline"
 	}
 	w.Header().Set("Content-Type", contentTypeFor(f.Ext))
-	w.Header().Set("Content-Disposition", disposition+`; filename="`+f.File+`.`+f.Ext+`"`)
+	w.Header().Set("Content-Disposition", formatDisposition(disposition, f.File+"."+f.Ext))
 	if size > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	}
-	// Record the KOReader digest of the served file so positions pushed by
-	// e-ink devices (kosync) can be matched back to this book.
 	tee := &digestTee{}
 	copied, _ := io.Copy(io.MultiWriter(w, tee), rc)
 	s.recordDigest(tee, f.ID, size, copied)
@@ -478,21 +490,24 @@ func (s *Server) handleBookZip(w http.ResponseWriter, r *http.Request) {
 	if f == nil {
 		return
 	}
-	rc, _, err := s.lib.Open(f.Folder, f.File, f.Ext)
+	rc, size, err := s.lib.Open(f.Folder, f.File, f.Ext)
 	if err != nil {
 		s.apiError(w, err)
 		return
 	}
 	defer rc.Close()
+	if size > 64<<20 {
+		http.Error(w, "book too large to zip in memory", http.StatusRequestEntityTooLarge)
+		return
+	}
 
-	// Build the zip in memory so we can set Content-Length: without it OPDS
-	// clients (MoonReader) hang "at 100%" waiting for the size. An fb2.zip is
-	// small, so buffering is fine.
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
+	tee := &digestTee{}
 	entry, err := zw.Create(f.File + "." + f.Ext)
+	var copied int64
 	if err == nil {
-		_, err = io.Copy(entry, rc)
+		copied, err = io.Copy(io.MultiWriter(entry, tee), io.LimitReader(rc, 64<<20))
 	}
 	if err == nil {
 		err = zw.Close()
@@ -502,11 +517,12 @@ func (s *Server) handleBookZip(w http.ResponseWriter, r *http.Request) {
 		s.apiError(w, err)
 		return
 	}
+	s.recordDigest(tee, f.ID, size, copied)
 
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+f.File+`.`+f.Ext+`.zip"`)
+	w.Header().Set("Content-Disposition", formatDisposition("attachment", f.File+"."+f.Ext+".zip"))
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
-	w.Write(buf.Bytes())
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *Server) handleBookCompact(w http.ResponseWriter, r *http.Request) {
@@ -525,15 +541,15 @@ func (s *Server) handleBookCompact(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rc.Close()
 
-	data, err := io.ReadAll(rc)
+	data, err := io.ReadAll(io.LimitReader(rc, 64<<20))
 	if err != nil {
 		s.apiError(w, err)
 		return
 	}
 	compact := library.StripBinaries(data)
 	w.Header().Set("Content-Type", contentTypeFor("fb2"))
-	w.Header().Set("Content-Disposition", `attachment; filename="`+f.File+`.compact.fb2"`)
-	w.Write(compact)
+	w.Header().Set("Content-Disposition", formatDisposition("attachment", f.File+".compact.fb2"))
+	_, _ = w.Write(compact)
 }
 
 func contentTypeFor(ext string) string {

@@ -1,6 +1,5 @@
 import { t } from "../i18n";
 import { useState } from "react";
-import "./RateStars.css";
 
 // Interactive stars: a click sets the rating, clicking the current one clears it.
 const RateStars = ({ value = 0, onRate, disabled = false }) => {
@@ -8,15 +7,23 @@ const RateStars = ({ value = 0, onRate, disabled = false }) => {
   const shown = hover || value;
 
   return (
-    <div className="rate-stars" onMouseLeave={() => setHover(0)} role="radiogroup" aria-label={t("book.rate.yours")}>
+    <div
+      className="rate-stars"
+      onMouseLeave={() => setHover(0)}
+      role="radiogroup"
+      aria-label={t("book.rate.yours")}
+    >
       {[1, 2, 3, 4, 5].map((n) => (
         <button
           key={n}
           type="button"
+          role="radio"
+          aria-checked={n === value}
           className={`rate-stars__star ${n <= shown ? "is-filled" : ""} ${hover > 0 ? "is-hovering" : ""}`}
           disabled={disabled}
           onMouseEnter={() => setHover(n)}
           onFocus={() => setHover(n)}
+          onBlur={() => setHover(0)}
           onClick={() => onRate(n === value ? 0 : n)}
           aria-label={`${n} / 5`}
           title={`${n} / 5`}

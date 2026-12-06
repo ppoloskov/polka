@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // BookInput is a single book for bulk import.
@@ -87,14 +88,28 @@ func BookIdentity(title string, authors []AuthorName) string {
 		return ""
 	}
 	sort.Strings(parts)
-	return title + "\x00" + strings.Join(parts, "\x00")
+	return title + "\x1f" + strings.Join(parts, "\x1f")
 }
 
 func identityPart(s string) string {
 	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r >= 'а' && r <= 'я' || r == 'ё' {
+	needSpace := false
+	for _, r := range strings.TrimSpace(s) {
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			if needSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteRune(unicode.ToLower(r))
+			needSpace = false
+		case r == '+' || r == '#' || r == '&' || r == '@' || unicode.IsSymbol(r):
+			if needSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
 			b.WriteRune(r)
+			needSpace = false
+		default:
+			needSpace = b.Len() > 0
 		}
 	}
 	return b.String()
@@ -119,7 +134,7 @@ func (s *Store) NewImportPreservingIDs(ctx context.Context, ids map[string]int64
 }
 
 func (s *Store) newImport(ctx context.Context, ids map[string]int64, maxID int64, preserve bool) (*ImportSession, error) {
-	n, err := s.BookCount(ctx)
+	n, err := s.TotalBooksCount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -147,6 +162,7 @@ func (s *Store) newImport(ctx context.Context, ids map[string]int64, maxID int64
 		stableIDs: ids, nextBookID: maxID, preserveIDs: preserve,
 	}
 	if err := im.begin(); err != nil {
+		im.Abort()
 		return nil, err
 	}
 	return im, nil
@@ -180,6 +196,10 @@ func (im *ImportSession) begin() error {
 		bg: prep(`INSERT OR IGNORE INTO book_genres (book_id, genre_id) VALUES (?, ?)`),
 		bk: prep(`INSERT OR IGNORE INTO book_keywords (book_id, keyword_id) VALUES (?, ?)`),
 	}
+	if err != nil {
+		_ = tx.Rollback()
+		im.tx = nil
+	}
 	return err
 }
 
@@ -187,6 +207,7 @@ func (im *ImportSession) commitBatch() error {
 	if err := im.tx.Commit(); err != nil {
 		return err
 	}
+	im.tx = nil
 	im.batch = 0
 	return im.begin()
 }
@@ -316,11 +337,36 @@ func (im *ImportSession) Finish() (ImportStats, error) {
 	if err := im.tx.Commit(); err != nil {
 		return im.stats, err
 	}
+	im.tx = nil
 
 	for _, idx := range schemaIndexes {
 		if _, err := im.s.db.ExecContext(im.ctx, idx); err != nil {
 			return im.stats, fmt.Errorf("index: %w", err)
 		}
+	}
+
+	// Populate denormalized books.authors_json and materialized genre_counts in bulk.
+	if _, err := im.s.db.ExecContext(im.ctx, `
+		UPDATE books SET authors_json = coalesce((
+			SELECT json_group_array(json_object('id', id, 'name', name))
+			FROM (
+				SELECT a.id AS id, trim(a.last_name || ' ' || a.first_name) AS name
+				FROM book_authors ba JOIN authors a ON a.id = ba.author_id
+				WHERE ba.book_id = books.id
+				ORDER BY ba.author_id
+			)
+		), '[]')`); err != nil {
+		return im.stats, fmt.Errorf("authors_json: %w", err)
+	}
+	if _, err := im.s.db.ExecContext(im.ctx, `DELETE FROM genre_counts`); err != nil {
+		return im.stats, err
+	}
+	if _, err := im.s.db.ExecContext(im.ctx, `
+		INSERT INTO genre_counts (genre_id, count)
+		SELECT bg.genre_id, count(*)
+		FROM book_genres bg JOIN books b ON b.id = bg.book_id AND b.deleted = 0
+		GROUP BY bg.genre_id`); err != nil {
+		return im.stats, fmt.Errorf("genre_counts: %w", err)
 	}
 
 	if _, err := im.s.db.ExecContext(im.ctx, `DELETE FROM book_search`); err != nil {
@@ -371,6 +417,7 @@ func (im *ImportSession) Finish() (ImportStats, error) {
 func (im *ImportSession) Abort() {
 	if im.tx != nil {
 		im.tx.Rollback()
+		im.tx = nil
 	}
 }
 

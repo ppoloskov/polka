@@ -65,7 +65,7 @@ func EPUBText(r io.ReaderAt, size int64, imgURL func(string) string) (*FB2Text, 
 	if err != nil {
 		return nil, err
 	}
-	err = xml.NewDecoder(rc).Decode(&opf)
+	err = xml.NewDecoder(io.LimitReader(rc, maxBinaryBytes)).Decode(&opf)
 	rc.Close()
 	if err != nil {
 		return nil, fmt.Errorf("parse opf: %w", err)
@@ -74,7 +74,11 @@ func EPUBText(r io.ReaderAt, size int64, imgURL func(string) string) (*FB2Text, 
 	hrefByID := map[string]string{}
 	for _, it := range opf.Manifest.Items {
 		if strings.Contains(it.MediaType, "html") {
-			hrefByID[it.ID] = it.Href
+			href := it.Href
+			if u, err := url.PathUnescape(href); err == nil {
+				href = u
+			}
+			hrefByID[it.ID] = href
 		}
 	}
 
@@ -105,7 +109,7 @@ func EPUBText(r io.ReaderAt, size int64, imgURL func(string) string) (*FB2Text, 
 		if !ok {
 			continue
 		}
-		docPath := path.Join(opfDir, href)
+		docPath := path.Clean(path.Join(opfDir, href))
 		rc, err := openZipFile(zr, docPath)
 		if err != nil {
 			continue
@@ -157,25 +161,31 @@ func epubChapterHTML(r io.Reader, baseDir string, imgURL func(string) string, im
 	}
 	var sb strings.Builder
 
-	var findBody func(*html.Node) *html.Node
-	findBody = func(n *html.Node) *html.Node {
+	var findBody func(*html.Node, int) *html.Node
+	findBody = func(n *html.Node, depth int) *html.Node {
+		if depth > maxDepth {
+			return nil
+		}
 		if n.Type == html.ElementNode && n.Data == "body" {
 			return n
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			if b := findBody(c); b != nil {
+			if b := findBody(c, depth+1); b != nil {
 				return b
 			}
 		}
 		return nil
 	}
-	bodyNode := findBody(doc)
+	bodyNode := findBody(doc, 0)
 	if bodyNode == nil {
 		return "", ""
 	}
 
-	var render func(*html.Node)
-	render = func(n *html.Node) {
+	var render func(*html.Node, int)
+	render = func(n *html.Node, depth int) {
+		if depth > maxDepth {
+			return
+		}
 		switch n.Type {
 		case html.TextNode:
 			sb.WriteString(html.EscapeString(n.Data))
@@ -202,10 +212,14 @@ func epubChapterHTML(r io.Reader, baseDir string, imgURL func(string) string, im
 				// Internal links (table of contents etc.) survive as
 				// chapter jumps; the target is resolved in a second pass.
 				if href := nodeAttr(n, "href"); href != "" && !strings.Contains(href, "://") && !strings.HasPrefix(href, "#") {
-					target := path.Clean(path.Join(baseDir, strings.SplitN(href, "#", 2)[0]))
+					rawTarget := strings.SplitN(href, "#", 2)[0]
+					if u, err := url.PathUnescape(rawTarget); err == nil {
+						rawTarget = u
+					}
+					target := path.Clean(path.Join(baseDir, rawTarget))
 					sb.WriteString(`<a data-doc="` + html.EscapeString(target) + `">`)
 					for c := n.FirstChild; c != nil; c = c.NextSibling {
-						render(c)
+						render(c, depth+1)
 					}
 					sb.WriteString("</a>")
 					return
@@ -220,7 +234,7 @@ func epubChapterHTML(r io.Reader, baseDir string, imgURL func(string) string, im
 				sb.WriteString("<" + tag + ">")
 			}
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				render(c)
+				render(c, depth+1)
 			}
 			if allowed && !voidTag(tag) {
 				sb.WriteString("</" + tag + ">")
@@ -228,16 +242,19 @@ func epubChapterHTML(r io.Reader, baseDir string, imgURL func(string) string, im
 			return
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			render(c)
+			render(c, depth+1)
 		}
 	}
-	render(bodyNode)
+	render(bodyNode, 0)
 	return title, sb.String()
 }
 
 func writeImg(sb *strings.Builder, baseDir, src string, imgURL func(string) string, imgDims func(string) (int, int)) {
 	if strings.Contains(src, "://") {
 		return // remote images are dropped
+	}
+	if u, err := url.PathUnescape(src); err == nil {
+		src = u
 	}
 	full := path.Clean(path.Join(baseDir, src))
 	dims := ""
@@ -260,53 +277,66 @@ func nodeAttr(n *html.Node, names ...string) string {
 
 func textContent(n *html.Node) string {
 	var sb strings.Builder
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
+	var walk func(*html.Node, int)
+	walk = func(n *html.Node, depth int) {
+		if depth > maxDepth {
+			return
+		}
 		if n.Type == html.TextNode {
 			sb.WriteString(n.Data)
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
+			walk(c, depth+1)
 		}
 	}
-	walk(n)
+	walk(n, 0)
 	return sb.String()
 }
 
 func voidTag(tag string) bool { return tag == "br" || tag == "hr" || tag == "img" }
 
-// EPUBBinary returns a file from inside the archive (chapter images).
-// name is the PathEscape-d archive path produced by EPUBText.
+var epubMediaMime = map[string]string{
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".png":  "image/png",
+	".gif":  "image/gif",
+	".svg":  "image/svg+xml",
+	".webp": "image/webp",
+	".jxl":  "image/jxl",
+	".avif": "image/avif",
+	".bmp":  "image/bmp",
+}
+
+// EPUBBinary returns a media/image file from inside the archive (chapter images).
+// name may be raw (already unescaped by net/http.ServeMux) or url.PathEscape-d.
 func EPUBBinary(r io.ReaderAt, size int64, name string) ([]byte, string, error) {
-	decoded, err := url.PathUnescape(name)
-	if err != nil {
-		return nil, "", err
-	}
 	zr, err := zip.NewReader(r, size)
 	if err != nil {
 		return nil, "", err
 	}
-	rc, err := openZipFile(zr, decoded)
-	if err != nil {
+	mime, allowed := epubMediaMime[strings.ToLower(path.Ext(name))]
+	var rc io.ReadCloser
+	if allowed {
+		rc, _ = openZipFile(zr, name)
+	}
+	if rc == nil {
+		if unescaped, uerr := url.PathUnescape(name); uerr == nil && unescaped != name {
+			if m, ok := epubMediaMime[strings.ToLower(path.Ext(unescaped))]; ok {
+				if rc2, oerr := openZipFile(zr, unescaped); oerr == nil {
+					rc = rc2
+					mime = m
+					allowed = true
+				}
+			}
+		}
+	}
+	if !allowed || rc == nil {
 		return nil, "", ErrNoFile
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(rc)
+	data, err := boundedReadAll(rc, maxBinaryBytes)
 	if err != nil {
 		return nil, "", err
-	}
-	mime := ""
-	switch strings.ToLower(path.Ext(decoded)) {
-	case ".jpg", ".jpeg":
-		mime = "image/jpeg"
-	case ".png":
-		mime = "image/png"
-	case ".gif":
-		mime = "image/gif"
-	case ".svg":
-		mime = "image/svg+xml"
-	case ".webp":
-		mime = "image/webp"
 	}
 	return data, mime, nil
 }

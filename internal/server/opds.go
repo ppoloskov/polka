@@ -1,17 +1,24 @@
 package server
 
 import (
+	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/vestigiumincaligne/polka/internal/auth"
 	"github.com/vestigiumincaligne/polka/internal/genres"
+	"github.com/vestigiumincaligne/polka/internal/library"
 	"github.com/vestigiumincaligne/polka/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // OPDS 1.2 (Atom) — catalog for mobile readers: Moon+ Reader,
@@ -30,6 +37,8 @@ const (
 type opdsFeed struct {
 	XMLName xml.Name    `xml:"feed"`
 	Xmlns   string      `xml:"xmlns,attr"`
+	XmlnsDC string      `xml:"xmlns:dc,attr,omitempty"`
+	XmlnsOP string      `xml:"xmlns:opds,attr,omitempty"`
 	ID      string      `xml:"id"`
 	Title   string      `xml:"title"`
 	Updated string      `xml:"updated"`
@@ -38,14 +47,20 @@ type opdsFeed struct {
 }
 
 type opdsLink struct {
-	Rel   string `xml:"rel,attr,omitempty"`
-	Href  string `xml:"href,attr"`
-	Type  string `xml:"type,attr,omitempty"`
-	Title string `xml:"title,attr,omitempty"`
+	Rel    string `xml:"rel,attr,omitempty"`
+	Href   string `xml:"href,attr"`
+	Type   string `xml:"type,attr,omitempty"`
+	Title  string `xml:"title,attr,omitempty"`
+	Length int64  `xml:"length,attr,omitempty"`
 }
 
 type opdsAuthor struct {
 	Name string `xml:"name"`
+}
+
+type opdsCategory struct {
+	Term  string `xml:"term,attr"`
+	Label string `xml:"label,attr,omitempty"`
 }
 
 type opdsContent struct {
@@ -54,13 +69,18 @@ type opdsContent struct {
 }
 
 type opdsEntry struct {
-	Title   string       `xml:"title"`
-	ID      string       `xml:"id"`
-	Updated string       `xml:"updated"`
-	Authors []opdsAuthor `xml:"author"`
-	Summary string       `xml:"summary,omitempty"`
-	Content *opdsContent `xml:"content,omitempty"`
-	Links   []opdsLink   `xml:"link"`
+	Title      string         `xml:"title"`
+	ID         string         `xml:"id"`
+	Updated    string         `xml:"updated"`
+	Authors    []opdsAuthor   `xml:"author"`
+	Language   string         `xml:"dc:language,omitempty"`
+	Issued     string         `xml:"dc:issued,omitempty"`
+	Publisher  string         `xml:"dc:publisher,omitempty"`
+	Identifier string         `xml:"dc:identifier,omitempty"`
+	Categories []opdsCategory `xml:"category,omitempty"`
+	Summary    *opdsContent   `xml:"summary,omitempty"`
+	Content    *opdsContent   `xml:"content,omitempty"`
+	Links      []opdsLink     `xml:"link"`
 }
 
 // opdsAuth — Basic authentication with a browser fallback to cookies.
@@ -86,6 +106,8 @@ func (s *Server) opdsAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) writeFeed(w http.ResponseWriter, feed *opdsFeed) {
 	feed.Xmlns = "http://www.w3.org/2005/Atom"
+	feed.XmlnsDC = "http://purl.org/dc/terms/"
+	feed.XmlnsOP = "http://opds-spec.org/2010/catalog"
 	feed.Updated = time.Now().UTC().Format(time.RFC3339)
 	feed.Links = append(feed.Links,
 		opdsLink{Rel: "start", Href: "/opds", Type: opdsNavType},
@@ -113,7 +135,47 @@ func opdsHumanSize(n int64) string {
 	}
 }
 
-func opdsBookEntry(b store.Book) opdsEntry {
+// stripAnnotationHTML converts simple annotation HTML (<p>, <br>, <em>...) to clean plain text.
+func stripAnnotationHTML(s string) string {
+	if s == "" {
+		return ""
+	}
+	repl := strings.NewReplacer("</p>", "\n\n", "</P>", "\n\n", "<br>", "\n", "<br/>", "\n", "<br />", "\n", "<BR>", "\n")
+	s = repl.Replace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	inTag := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '<':
+			inTag = true
+		case '>':
+			inTag = false
+		default:
+			if !inTag {
+				b.WriteByte(s[i])
+			}
+		}
+	}
+	lines := strings.Split(html.UnescapeString(b.String()), "\n")
+	out := make([]string, 0, len(lines))
+	blank := false
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			if len(out) > 0 && !blank {
+				out = append(out, "")
+				blank = true
+			}
+			continue
+		}
+		out = append(out, t)
+		blank = false
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func opdsBookEntry(b store.Book, meta *library.FB2Meta, genreCodes []string, lang string) opdsEntry {
 	now := time.Now().UTC().Format(time.RFC3339)
 	entry := opdsEntry{
 		Title:   b.Title,
@@ -125,6 +187,31 @@ func opdsBookEntry(b store.Book) opdsEntry {
 			entry.Authors = append(entry.Authors, opdsAuthor{Name: name})
 		}
 	}
+	if b.Lang != "" {
+		entry.Language = b.Lang
+	} else if meta != nil && meta.Lang != "" {
+		entry.Language = meta.Lang
+	}
+	if b.Year > 0 {
+		entry.Issued = strconv.Itoa(b.Year)
+	} else if meta != nil && meta.Year != "" {
+		entry.Issued = meta.Year
+	}
+	if meta != nil {
+		if meta.Publisher != "" {
+			entry.Publisher = meta.Publisher
+		}
+		if meta.ISBN != "" {
+			entry.Identifier = "urn:isbn:" + meta.ISBN
+		}
+	}
+	for _, code := range genreCodes {
+		entry.Categories = append(entry.Categories, opdsCategory{
+			Term:  code,
+			Label: genres.NameLang(code, lang),
+		})
+	}
+
 	var desc []string
 	if b.SeriesTitle != "" {
 		if b.SeqNumber > 0 {
@@ -142,11 +229,24 @@ func opdsBookEntry(b store.Book) opdsEntry {
 	if b.Size > 0 {
 		desc = append(desc, opdsHumanSize(b.Size))
 	}
-	if len(desc) > 0 {
-		line := strings.Join(desc, " · ")
+	metaLine := strings.Join(desc, " · ")
+
+	var annotHTML, annotText string
+	if meta != nil && meta.AnnotationHTML != "" {
+		annotHTML = meta.AnnotationHTML
+		annotText = stripAnnotationHTML(annotHTML)
+	}
+	switch {
+	case annotText != "" && metaLine != "":
+		entry.Summary = &opdsContent{Type: "text", Text: metaLine + "\n\n" + annotText}
+		entry.Content = &opdsContent{Type: "html", Text: "<p>" + html.EscapeString(metaLine) + "</p>" + annotHTML}
+	case annotText != "":
+		entry.Summary = &opdsContent{Type: "text", Text: annotText}
+		entry.Content = &opdsContent{Type: "html", Text: annotHTML}
+	case metaLine != "":
 		// Duplicate into summary and content: clients show different ones.
-		entry.Summary = line
-		entry.Content = &opdsContent{Type: "text", Text: line}
+		entry.Summary = &opdsContent{Type: "text", Text: metaLine}
+		entry.Content = &opdsContent{Type: "text", Text: metaLine}
 	}
 
 	id := strconv.FormatInt(b.ID, 10)
@@ -154,17 +254,17 @@ func opdsBookEntry(b store.Book) opdsEntry {
 	case "fb2":
 		entry.Links = append(entry.Links,
 			opdsLink{Rel: relAcquisition, Href: "/Images/zip/" + id, Type: "application/fb2+zip"},
-			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/x-fictionbook+xml"},
+			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/x-fictionbook+xml", Length: b.Size},
 		)
 	case "epub":
 		entry.Links = append(entry.Links,
-			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/epub+zip"})
+			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/epub+zip", Length: b.Size})
 	case "pdf":
 		entry.Links = append(entry.Links,
-			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/pdf"})
+			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/pdf", Length: b.Size})
 	default:
 		entry.Links = append(entry.Links,
-			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/octet-stream"})
+			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/octet-stream", Length: b.Size})
 	}
 	entry.Links = append(entry.Links,
 		opdsLink{Rel: relImage, Href: "/Images/covers/" + id, Type: "image/jpeg"},
@@ -173,8 +273,45 @@ func opdsBookEntry(b store.Book) opdsEntry {
 	return entry
 }
 
-// acquisitionFeed builds a paginated book-list feed.
-func (s *Server) acquisitionFeed(id, title, baseHref string, page int, books []store.Book, hasMore bool) *opdsFeed {
+// loadOpdsBookMeta batch-loads cached file metadata and genres for an OPDS page.
+func (s *Server) loadOpdsBookMeta(ctx context.Context, books []store.Book) (map[int64]*library.FB2Meta, map[int64][]string) {
+	if len(books) == 0 {
+		return nil, nil
+	}
+	ids := make([]int64, len(books))
+	for i, b := range books {
+		ids[i] = b.ID
+	}
+	genresByID, _ := s.st.BookGenresByIDs(ctx, ids)
+	if s.lib == nil {
+		return nil, genresByID
+	}
+	files, err := s.st.BookFilesByIDs(ctx, ids)
+	if err != nil || len(files) == 0 {
+		return nil, genresByID
+	}
+	metas := make(map[int64]*library.FB2Meta, len(files))
+	var mu sync.Mutex
+	g, _ := errgroup.WithContext(ctx)
+	g.SetLimit(8)
+	for _, f := range files {
+		f := f
+		g.Go(func() error {
+			if m, err := s.lib.Meta(f.Folder, f.File, f.Ext); err == nil && m != nil {
+				mu.Lock()
+				metas[f.ID] = m
+				mu.Unlock()
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return metas, genresByID
+}
+
+// acquisitionFeed builds a paginated book-list feed enriched with annotations,
+// genres, covers, and Dublin Core metadata for KOReader and other OPDS clients.
+func (s *Server) acquisitionFeed(r *http.Request, id, title, baseHref string, page int, books []store.Book, hasMore bool) *opdsFeed {
 	feed := &opdsFeed{ID: id, Title: title}
 	feed.Links = append(feed.Links, opdsLink{Rel: "self", Href: pageHref(baseHref, page), Type: opdsAcqType})
 	if hasMore {
@@ -183,8 +320,10 @@ func (s *Server) acquisitionFeed(id, title, baseHref string, page int, books []s
 	if page > 0 {
 		feed.Links = append(feed.Links, opdsLink{Rel: "previous", Href: pageHref(baseHref, page-1), Type: opdsAcqType})
 	}
+	lang := reqLang(r)
+	metas, genresByID := s.loadOpdsBookMeta(r.Context(), books)
 	for _, b := range books {
-		feed.Entries = append(feed.Entries, opdsBookEntry(b))
+		feed.Entries = append(feed.Entries, opdsBookEntry(b, metas[b.ID], genresByID[b.ID], lang))
 	}
 	return feed
 }
@@ -202,6 +341,9 @@ func pageHref(base string, page int) string {
 
 func opdsPage(r *http.Request) int {
 	if p, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && p > 0 {
+		if p > 10_000 {
+			return 10_000
+		}
 		return p
 	}
 	return 0
@@ -227,9 +369,19 @@ func (s *Server) handleOpdsRoot(w http.ResponseWriter, r *http.Request) {
 		{"genres", tr(lang, "opds.genres"), tr(lang, "opds.genres.sub"), "/opds/genres", opdsNavType},
 	}
 	if s.currentUser(r) != nil {
+		entries = append(entries,
+			struct{ id, title, sub, href, typ string }{
+				"reading", tr(lang, "opds.reading"), tr(lang, "opds.reading.sub"), "/opds/reading", opdsAcqType,
+			},
+			struct{ id, title, sub, href, typ string }{
+				"lists", tr(lang, "opds.lists"), tr(lang, "opds.lists.sub"), "/opds/lists", opdsNavType,
+			},
+		)
+	}
+	if s.hasOpdsCollections(r.Context()) {
 		entries = append(entries, struct {
 			id, title, sub, href, typ string
-		}{"reading", tr(lang, "opds.reading"), tr(lang, "opds.reading.sub"), "/opds/reading", opdsAcqType})
+		}{"collections", tr(lang, "opds.collections"), tr(lang, "opds.collections.sub"), "/opds/collections", opdsNavType})
 	}
 	for _, e := range entries {
 		feed.Entries = append(feed.Entries, opdsEntry{
@@ -246,25 +398,45 @@ func (s *Server) handleOpdsRoot(w http.ResponseWriter, r *http.Request) {
 // opdsBaseURL is the absolute prefix (scheme://host) for links that must be
 // absolute: mobile OPDS clients (MoonReader etc.) often fail to resolve a
 // relative OpenSearch template.
-func opdsBaseURL(r *http.Request) string {
+func (s *Server) opdsBaseURL(r *http.Request) string {
 	scheme := "http"
-	if requestIsSecure(r) {
+	if s.requestIsSecure(r) {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host
 }
 
-// GET /opds/opensearch — search description.
+type openSearchDesc struct {
+	XMLName        xml.Name      `xml:"OpenSearchDescription"`
+	Xmlns          string        `xml:"xmlns,attr"`
+	ShortName      string        `xml:"ShortName"`
+	Description    string        `xml:"Description"`
+	InputEncoding  string        `xml:"InputEncoding"`
+	OutputEncoding string        `xml:"OutputEncoding"`
+	URL            openSearchURL `xml:"Url"`
+}
+
+type openSearchURL struct {
+	Type     string `xml:"type,attr"`
+	Template string `xml:"template,attr"`
+}
+
+// GET /opds/opensearch — search description (XML-encoded to prevent injection).
 func (s *Server) handleOpdsOpenSearch(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", opdsSearchType)
-	base := opdsBaseURL(r)
-	fmt.Fprintf(w, "%s<OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\">\n"+
-		"  <ShortName>Полка</ShortName>\n"+
-		"  <Description>Поиск книг по названию, автору и серии</Description>\n"+
-		"  <InputEncoding>UTF-8</InputEncoding>\n"+
-		"  <OutputEncoding>UTF-8</OutputEncoding>\n"+
-		"  <Url type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\" template=\"%s/opds/search?q={searchTerms}\"/>\n"+
-		"</OpenSearchDescription>", xml.Header, base)
+	doc := openSearchDesc{
+		Xmlns:          "http://a9.com/-/spec/opensearch/1.1/",
+		ShortName:      "Полка",
+		Description:    "Поиск книг по названию, автору и серии",
+		InputEncoding:  "UTF-8",
+		OutputEncoding: "UTF-8",
+		URL: openSearchURL{
+			Type:     "application/atom+xml;profile=opds-catalog;kind=acquisition",
+			Template: s.opdsBaseURL(r) + "/opds/search?q={searchTerms}",
+		},
+	}
+	_, _ = w.Write([]byte(xml.Header))
+	_ = xml.NewEncoder(w).Encode(doc)
 }
 
 // GET /opds/new — new arrivals with pagination.
@@ -279,7 +451,7 @@ func (s *Server) handleOpdsNew(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		books = books[:opdsPageSize]
 	}
-	s.writeFeed(w, s.acquisitionFeed("urn:polka:new", tr(reqLang(r), "opds.new"), "/opds/new", page, books, hasMore))
+	s.writeFeed(w, s.acquisitionFeed(r, "urn:polka:new", tr(reqLang(r), "opds.new"), "/opds/new", page, books, hasMore))
 }
 
 // GET /opds/genres — genre navigation.
@@ -335,7 +507,7 @@ func (s *Server) handleOpdsGenre(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		books = books[:opdsPageSize]
 	}
-	s.writeFeed(w, s.acquisitionFeed("urn:polka:genre:"+code, genres.NameLang(code, reqLang(r)), "/opds/genre/"+code, page, books, hasMore))
+	s.writeFeed(w, s.acquisitionFeed(r, "urn:polka:genre:"+code, genres.NameLang(code, reqLang(r)), "/opds/genre/"+code, page, books, hasMore))
 }
 
 // GET /opds/search?q= — search by title/author/series.
@@ -351,8 +523,8 @@ func (s *Server) handleOpdsSearch(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		books = books[:opdsPageSize]
 	}
-	base := "/opds/search?q=" + strings.ReplaceAll(query, " ", "+")
-	s.writeFeed(w, s.acquisitionFeed("urn:polka:search", tr(reqLang(r), "opds.search", query), base, page, books, hasMore))
+	base := "/opds/search?q=" + url.QueryEscape(query)
+	s.writeFeed(w, s.acquisitionFeed(r, "urn:polka:search", tr(reqLang(r), "opds.search", query), base, page, books, hasMore))
 }
 
 // GET /opds/reading — books with a reading position (login required).
@@ -377,7 +549,152 @@ func (s *Server) handleOpdsReading(w http.ResponseWriter, r *http.Request) {
 		s.apiError(w, err)
 		return
 	}
-	s.writeFeed(w, s.acquisitionFeed("urn:polka:reading", tr(reqLang(r), "opds.reading"), "/opds/reading", 0, books, false))
+	s.writeFeed(w, s.acquisitionFeed(r, "urn:polka:reading", tr(reqLang(r), "opds.reading"), "/opds/reading", 0, books, false))
+}
+
+func opdsListTitle(l auth.List, lang string) string {
+	if l.Builtin == auth.BuiltinWishlist {
+		return tr(lang, "shelf.wishlist")
+	}
+	return l.Name
+}
+
+// GET /opds/lists — authenticated user's custom book shelves and wishlist.
+func (s *Server) handleOpdsLists(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		w.Header().Set("WWW-Authenticate", `Basic realm="Polka", charset="UTF-8"`)
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	lists, err := s.users.Lists(r.Context(), u.ID)
+	if err != nil {
+		s.apiError(w, err)
+		return
+	}
+	lang := reqLang(r)
+	now := time.Now().UTC().Format(time.RFC3339)
+	feed := &opdsFeed{ID: "urn:polka:lists", Title: tr(lang, "opds.lists")}
+	feed.Links = append(feed.Links, opdsLink{Rel: "self", Href: "/opds/lists", Type: opdsNavType})
+	for _, l := range lists {
+		feed.Entries = append(feed.Entries, opdsEntry{
+			Title:   opdsListTitle(l, lang),
+			ID:      fmt.Sprintf("urn:polka:list:%d", l.ID),
+			Updated: now,
+			Content: &opdsContent{Type: "text", Text: tr(lang, "opds.books", l.Books)},
+			Links:   []opdsLink{{Href: fmt.Sprintf("/opds/lists/%d", l.ID), Type: opdsAcqType}},
+		})
+	}
+	s.writeFeed(w, feed)
+}
+
+// GET /opds/lists/{id} — books on a user's custom shelf (paginated).
+func (s *Server) handleOpdsListBooks(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if u == nil {
+		w.Header().Set("WWW-Authenticate", `Basic realm="Polka", charset="UTF-8"`)
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	id, ok := listIDParam(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	list, err := s.users.GetList(r.Context(), u.ID, id)
+	if err != nil {
+		s.listError(w, err)
+		return
+	}
+	page := opdsPage(r)
+	ids, err := s.users.ListBookIDs(r.Context(), u.ID, id, opdsPageSize+1, page*opdsPageSize)
+	if err != nil {
+		s.listError(w, err)
+		return
+	}
+	hasMore := len(ids) > opdsPageSize
+	if hasMore {
+		ids = ids[:opdsPageSize]
+	}
+	books, err := s.st.BooksByIDs(r.Context(), ids)
+	if err != nil {
+		s.apiError(w, err)
+		return
+	}
+	title := opdsListTitle(*list, reqLang(r))
+	base := fmt.Sprintf("/opds/lists/%d", id)
+	s.writeFeed(w, s.acquisitionFeed(r, fmt.Sprintf("urn:polka:list:%d", id), title, base, page, books, hasMore))
+}
+
+func (s *Server) hasOpdsCollections(ctx context.Context) bool {
+	if s.cols == nil {
+		return false
+	}
+	list, err := s.cols.List(ctx)
+	if err != nil {
+		return false
+	}
+	disabled := s.disabledOrigins(ctx)
+	for _, c := range list {
+		if c.Matched > 0 && !disabled[c.Origin] {
+			return true
+		}
+	}
+	return false
+}
+
+// GET /opds/collections — curated and imported collection shelves.
+func (s *Server) handleOpdsCollections(w http.ResponseWriter, r *http.Request) {
+	lang := reqLang(r)
+	now := time.Now().UTC().Format(time.RFC3339)
+	feed := &opdsFeed{ID: "urn:polka:collections", Title: tr(lang, "opds.collections")}
+	feed.Links = append(feed.Links, opdsLink{Rel: "self", Href: "/opds/collections", Type: opdsNavType})
+	if s.cols != nil {
+		list, err := s.cols.List(r.Context())
+		if err != nil {
+			s.collectionsError(w, err)
+			return
+		}
+		disabled := s.disabledOrigins(r.Context())
+		for _, c := range list {
+			if c.Matched == 0 || disabled[c.Origin] {
+				continue
+			}
+			sub := tr(lang, "shelf.collection.sub", c.Matched, c.Total)
+			if c.Description != "" {
+				sub = c.Description + " · " + sub
+			}
+			feed.Entries = append(feed.Entries, opdsEntry{
+				Title:   c.Title,
+				ID:      "urn:polka:collection:" + c.Slug,
+				Updated: now,
+				Content: &opdsContent{Type: "text", Text: sub},
+				Links:   []opdsLink{{Href: "/opds/collections/" + url.PathEscape(c.Slug), Type: opdsAcqType}},
+			})
+		}
+	}
+	s.writeFeed(w, feed)
+}
+
+// GET /opds/collections/{slug} — books in a curated collection (paginated).
+func (s *Server) handleOpdsCollectionBooks(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	page := opdsPage(r)
+	books, title, err := s.collectionShelfBooks(r.Context(), slug, opdsPageSize+1, page*opdsPageSize)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		s.apiError(w, err)
+		return
+	}
+	hasMore := len(books) > opdsPageSize
+	if hasMore {
+		books = books[:opdsPageSize]
+	}
+	base := "/opds/collections/" + url.PathEscape(slug)
+	s.writeFeed(w, s.acquisitionFeed(r, "urn:polka:collection:"+slug, title, base, page, books, hasMore))
 }
 
 // --- Author and series navigation (alphabetical browse) ---
@@ -477,7 +794,7 @@ func (s *Server) handleOpdsAuthor(w http.ResponseWriter, r *http.Request) {
 		s.apiError(w, err)
 		return
 	}
-	s.writeFeed(w, s.acquisitionFeed(fmt.Sprintf("urn:polka:author:%d", id), name, fmt.Sprintf("/opds/author/%d", id), 0, books, false))
+	s.writeFeed(w, s.acquisitionFeed(r, fmt.Sprintf("urn:polka:author:%d", id), name, fmt.Sprintf("/opds/author/%d", id), 0, books, false))
 }
 
 // GET /opds/series/{letter} — series for a letter.
@@ -530,5 +847,5 @@ func (s *Server) handleOpdsSeriesOne(w http.ResponseWriter, r *http.Request) {
 		s.apiError(w, err)
 		return
 	}
-	s.writeFeed(w, s.acquisitionFeed(fmt.Sprintf("urn:polka:seriesbooks:%d", id), title, fmt.Sprintf("/opds/series/id/%d", id), 0, books, false))
+	s.writeFeed(w, s.acquisitionFeed(r, fmt.Sprintf("urn:polka:seriesbooks:%d", id), title, fmt.Sprintf("/opds/series/id/%d", id), 0, books, false))
 }

@@ -6,11 +6,17 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gen2brain/jpegxl"
 )
 
 // Fixtures: zip archives and folders are built in a temp root; 7z archives
@@ -338,14 +344,11 @@ func TestCover(t *testing.T) {
 		t.Errorf("empty folder: %v", err)
 	}
 
-	// The cache is bounded: after coverCacheSize entries it starts over.
+	// The cache is bounded: LRU never exceeds coverCacheSize.
 	for i := int64(1000); i < 1000+coverCacheSize+1; i++ {
 		fresh.Cover(i, "missing.zip", "1", "fb2")
 	}
-	fresh.mu.Lock()
-	n := len(fresh.covers)
-	fresh.mu.Unlock()
-	if n > coverCacheSize {
+	if n := fresh.covers.Len(); n > coverCacheSize {
 		t.Errorf("cover cache grew to %d", n)
 	}
 }
@@ -367,13 +370,13 @@ func TestSniffImageMime(t *testing.T) {
 		}
 	}
 	// A non-JXL cover passes normalizeCover untouched; a JXL signature with
-	// no valid stream falls back to the original bytes.
-	if d, m := normalizeCover(pngBytes, "image/png"); m != "image/png" || !bytes.Equal(d, pngBytes) {
-		t.Error("png must pass through")
+	// no valid stream returns an error instead of serving broken bytes as JPEG.
+	if d, m, err := normalizeCover(pngBytes, "image/png"); err != nil || m != "image/png" || !bytes.Equal(d, pngBytes) {
+		t.Errorf("png must pass through: %v %q", err, m)
 	}
 	bad := []byte("\xFF\x0Abroken")
-	if d, m := normalizeCover(bad, "image/jxl"); m != "image/jxl" || !bytes.Equal(d, bad) {
-		t.Error("undecodable jxl must be returned as is")
+	if _, _, err := normalizeCover(bad, "image/jxl"); err == nil {
+		t.Error("undecodable jxl must return an error")
 	}
 }
 
@@ -428,8 +431,12 @@ func TestTextBinaryMeta(t *testing.T) {
 	if err != nil || meta.Title != "Тестовая книга" || len(meta.Cover) != 0 {
 		t.Errorf("meta (without cover): %+v %v", meta, err)
 	}
-	if _, err := l.Meta("a.zip", "3", "epub"); !errors.Is(err, ErrNoFile) {
-		t.Errorf("meta of non-fb2: %v", err)
+	emeta, err := l.Meta("a.zip", "3", "epub")
+	if err != nil || emeta.Title != "Test Epub" {
+		t.Errorf("meta of epub: %+v %v", emeta, err)
+	}
+	if _, err := l.Meta("a.zip", "2", "txt"); !errors.Is(err, ErrNoFile) {
+		t.Errorf("meta of unsupported format: %v", err)
 	}
 	if _, err := l.Meta("a.zip", "9", "fb2"); !errors.Is(err, ErrNoFile) {
 		t.Errorf("meta of missing book: %v", err)
@@ -483,5 +490,192 @@ func TestArchiveCandidates(t *testing.T) {
 	err := entryNotFound("x", []string{"1", "2", "3", "4", "5", "6", "7"})
 	if !strings.Contains(err.Error(), "among 7 entries") || strings.Contains(err.Error(), "6") {
 		t.Errorf("entryNotFound sample: %v", err)
+	}
+}
+
+func TestSymlinkEscapeRejected(t *testing.T) {
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "secret.txt")
+	os.WriteFile(secretFile, []byte("top-secret"), 0o644)
+	outsideZip := filepath.Join(outside, "out.zip")
+	writeZip(t, outsideZip, map[string][]byte{"1.fb2": []byte("outside-book")})
+
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "loose"), 0o755)
+	if err := os.Symlink(secretFile, filepath.Join(root, "loose", "1.txt")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if err := os.Symlink(outsideZip, filepath.Join(root, "escape.zip")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	l := New(root)
+	defer l.Close()
+
+	var nilLib *Library
+	if err := nilLib.Close(); err != nil {
+		t.Errorf("nil Close() = %v", err)
+	}
+
+	if l.HasArchive("escape.zip") {
+		t.Error("HasArchive must reject symlink escaping root")
+	}
+	if _, _, err := l.Open("escape.zip", "1", "fb2"); !errors.Is(err, ErrNoFile) {
+		t.Errorf("Open symlinked archive = %v, want ErrNoFile", err)
+	}
+	if _, _, err := l.Open("loose", "1", "txt"); !errors.Is(err, ErrNoFile) {
+		t.Errorf("Open symlinked file = %v, want ErrNoFile", err)
+	}
+}
+
+func TestJXLDecodeLimitAndTransparentComposite(t *testing.T) {
+	// 8x8 fully transparent RGBA image -> JXL -> DecodeJXLToJPEG must composite onto white.
+	img := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0, B: 0, A: 0})
+		}
+	}
+	var jxlBuf bytes.Buffer
+	if err := jpegxl.Encode(&jxlBuf, img); err != nil {
+		t.Fatalf("jpegxl.Encode: %v", err)
+	}
+	jxlBytes := jxlBuf.Bytes()
+	if !IsJXL(jxlBytes) {
+		t.Fatal("IsJXL failed on encoded JXL")
+	}
+
+	// Pixel cap enforced before full decode.
+	if _, err := DecodeJXLToJPEG(jxlBytes, 16); err == nil {
+		t.Error("expected pixel cap error for 8x8=64 > 16")
+	}
+
+	jpgBytes, err := DecodeJXLToJPEG(jxlBytes, MaxCoverPixels)
+	if err != nil {
+		t.Fatalf("DecodeJXLToJPEG: %v", err)
+	}
+	decoded, err := jpeg.Decode(bytes.NewReader(jpgBytes))
+	if err != nil {
+		t.Fatalf("jpeg.Decode: %v", err)
+	}
+	r, g, b, _ := decoded.At(4, 4).RGBA()
+	if r>>8 < 245 || g>>8 < 245 || b>>8 < 245 {
+		t.Errorf("transparent JXL pixel = (%d,%d,%d), want white (>=245)", r>>8, g>>8, b>>8)
+	}
+
+	// Library.Binary also normalizes JXL illustrations in FB2.
+	root := t.TempDir()
+	fb2WithJXL := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<FictionBook><body><section><p>Hi</p></section></body>
+<binary id="pic.jxl" content-type="image/jxl">%s</binary></FictionBook>`,
+		base64.StdEncoding.EncodeToString(jxlBytes))
+	writeZip(t, filepath.Join(root, "j.zip"), map[string][]byte{"1.fb2": []byte(fb2WithJXL)})
+	l := New(root)
+	defer l.Close()
+	data, mime, err := l.Binary("j.zip", "1", "fb2", "pic.jxl")
+	if err != nil || mime != "image/jpeg" || !bytes.HasPrefix(data, []byte{0xFF, 0xD8, 0xFF}) {
+		t.Errorf("Library.Binary JXL = (%d bytes, %q, %v)", len(data), mime, err)
+	}
+}
+
+func TestEPUBPercentEncodedCyrillicAndBinaryGuard(t *testing.T) {
+	chName := "глава 1.xhtml"
+	imgName := "картинки/обложка 100%.png"
+	escCh := url.PathEscape(chName)
+	escImg := "картинки/" + url.PathEscape("обложка 100%.png")
+
+	opf := fmt.Sprintf(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Кириллица</dc:title></metadata>
+<manifest>
+  <item id="ch1" href="%s" media-type="application/xhtml+xml"/>
+  <item id="cov" href="%s" media-type="image/png" properties="cover-image"/>
+</manifest>
+<spine><itemref idref="ch1"/></spine></package>`, escCh, escImg)
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	add := func(name string, data []byte) {
+		w, _ := zw.Create(name)
+		w.Write(data)
+	}
+	add("META-INF/container.xml", []byte(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`))
+	add("OEBPS/content.opf", []byte(opf))
+	add("OEBPS/"+chName, []byte(fmt.Sprintf(`<html><body><h1>Привет</h1><p><a href="%s">link</a></p><img src="%s"/></body></html>`, escCh, escImg)))
+	add("OEBPS/"+imgName, pngBytes)
+	add("OEBPS/script.js", []byte("alert(1)"))
+	zw.Close()
+
+	epubBytes := buf.Bytes()
+	cov, mime, err := EPUBCover(bytes.NewReader(epubBytes), int64(len(epubBytes)))
+	if err != nil || mime != "image/png" || !bytes.Equal(cov, pngBytes) {
+		t.Fatalf("EPUBCover cyrillic: %d %q %v", len(cov), mime, err)
+	}
+
+	text, err := EPUBText(bytes.NewReader(epubBytes), int64(len(epubBytes)), func(s string) string { return "/img/" + s })
+	if err != nil || len(text.Chapters) != 1 || text.Chapters[0].Title != "Привет" {
+		t.Fatalf("EPUBText cyrillic: %+v %v", text, err)
+	}
+	if !strings.Contains(text.Chapters[0].HTML, `width="1" height="1"`) {
+		t.Errorf("image dims missing for percent-encoded cyrillic img: %s", text.Chapters[0].HTML)
+	}
+
+	// ServeMux-unescaped PathValue (contains literal '%' in filename) and escaped path both work.
+	for _, query := range []string{"OEBPS/" + imgName, "OEBPS/" + url.PathEscape(imgName)} {
+		d, m, err := EPUBBinary(bytes.NewReader(epubBytes), int64(len(epubBytes)), query)
+		if err != nil || m != "image/png" || !bytes.Equal(d, pngBytes) {
+			t.Errorf("EPUBBinary(%q) = (%d, %q, %v)", query, len(d), m, err)
+		}
+	}
+	// Non-media files must be rejected.
+	for _, forbidden := range []string{"OEBPS/content.opf", "OEBPS/" + chName, "OEBPS/script.js"} {
+		if _, _, err := EPUBBinary(bytes.NewReader(epubBytes), int64(len(epubBytes)), forbidden); !errors.Is(err, ErrNoFile) {
+			t.Errorf("EPUBBinary(%q) = %v, want ErrNoFile", forbidden, err)
+		}
+	}
+}
+
+func TestDeepNestedHTMLAndFB2DepthGuard(t *testing.T) {
+	depth := 500
+	deepHTML := "<html><body>" + strings.Repeat("<div>", depth) + "<p>Deep</p>" + strings.Repeat("</div>", depth) + "</body></html>"
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	add := func(name, data string) {
+		w, _ := zw.Create(name)
+		w.Write([]byte(data))
+	}
+	add("META-INF/container.xml", `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`)
+	add("content.opf", `<package><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="ok" href="ok.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/><itemref idref="ok"/></spine></package>`)
+	add("c.xhtml", deepHTML)
+	add("ok.xhtml", `<html><body><p>OK</p></body></html>`)
+	zw.Close()
+	if _, err := EPUBText(bytes.NewReader(buf.Bytes()), int64(buf.Len()), nil); err != nil {
+		t.Fatalf("EPUBText deep HTML: %v", err)
+	}
+
+	deepFB2 := `<FictionBook><body><section><title><p>Ch</p></title><p>` +
+		strings.Repeat("<emphasis>", depth) + "Hi" + strings.Repeat("</emphasis>", depth) +
+		`</p></section></body></FictionBook>`
+	if _, err := ParseFB2Text(strings.NewReader(deepFB2), nil); err != nil {
+		t.Fatalf("ParseFB2Text deep XML: %v", err)
+	}
+}
+
+func TestTransientCoverErrorNotNegativelyCached(t *testing.T) {
+	root := t.TempDir()
+	// Corrupt JXL cover in sidecar produces a transient decode/normalize error (not ErrNoFile).
+	writeZip(t, filepath.Join(root, "covers", "a.zip"), map[string][]byte{"1.jxl": []byte("\xFF\x0Abroken")})
+	writeZip(t, filepath.Join(root, "a.zip"), map[string][]byte{"1.fb2": []byte(testFB2)})
+
+	l := New(root)
+	defer l.Close()
+
+	if _, _, err := l.Cover(1, "a.zip", "1", "fb2"); err == nil || errors.Is(err, ErrNoFile) {
+		t.Fatalf("expected non-ErrNoFile transient error, got %v", err)
+	}
+	// Replace sidecar with a valid PNG cover; must succeed instead of hitting negative cache.
+	writeZip(t, filepath.Join(root, "covers", "a.zip"), map[string][]byte{"1.png": pngBytes})
+	data, mime, err := l.Cover(1, "a.zip", "1", "fb2")
+	if err != nil || mime != "image/png" || !bytes.Equal(data, pngBytes) {
+		t.Errorf("after fixing transient error: (%d, %q, %v)", len(data), mime, err)
 	}
 }

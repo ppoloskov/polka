@@ -12,7 +12,6 @@ import {
   saveFB2Progress,
   saveReaderPrefs,
 } from "../api/reader";
-import "./ReaderPage.css";
 
 // PDF and EPUB engines are heavy — load them only when such a file is opened.
 const PdfReader = lazy(() => import("./PdfReader"));
@@ -140,10 +139,16 @@ const ReaderPage = () => {
     let cancelled = false;
     restoring.current = true;
     interacted.current = false;
+    serverStored.current = false;
     digest.current = "";
     saveGeneration.current++;
     syncBlocked.current = false;
     latestPosition.current = null;
+    setError(null);
+    setMeta(null);
+    setLoaded([]);
+    setNote(null);
+    setTocOpen(false);
     setRemoteProgress(null);
     Promise.all([fetchReadMeta(bookId), fetchProgress(bookId).catch(() => null)])
       .then(([m, prog]) => {
@@ -358,8 +363,10 @@ const ReaderPage = () => {
     const ref = e.target.closest("[data-note]");
     if (!ref) return;
     e.preventDefault();
-    const html = meta?.notes?.[ref.getAttribute("data-note")];
-    if (html) setNote({ html });
+    const noteId = ref.getAttribute("data-note");
+    if (noteId && meta?.notes && Object.hasOwn(meta.notes, noteId) && typeof meta.notes[noteId] === "string") {
+      setNote({ html: meta.notes[noteId] });
+    }
   };
 
   // --- Touch: tapping a screen edge flips chapters (touch devices only) ---

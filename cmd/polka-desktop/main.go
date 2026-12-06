@@ -125,7 +125,9 @@ func run() error {
 		fmt.Println("Режим синхронизации с сервером:", syncCfg.Server)
 	}
 
-	srv := server.New(cfg, log, st, library.New(cfg.LibraryDir), users, sync, webFS)
+	lib := library.New(cfg.LibraryDir)
+	defer lib.Close()
+	srv := server.New(cfg, log, st, lib, users, sync, webFS)
 
 	// Listen on a free port: multiple app instances do not conflict.
 	listener, err := net.Listen("tcp", cfg.Addr)
@@ -149,22 +151,28 @@ func run() error {
 		return srv.Shutdown(ctx)
 	}
 
-	// Signals and server errors terminate the application from any state.
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+
+	if noBrowser {
+		select {
+		case <-stop:
+			return shutdown()
+		case err := <-errCh:
+			_ = shutdown()
+			return err
+		}
+	}
+
+	// Signals or server errors trigger clean shutdown via defer chain.
 	go func() {
 		select {
 		case <-stop:
 		case err := <-errCh:
 			fmt.Fprintln(os.Stderr, "polka-desktop:", err)
 		}
-		shutdown()
-		os.Exit(0)
+		_ = shutdown()
 	}()
-
-	if noBrowser {
-		select {} // server only; live until a signal
-	}
 
 	// The native window (Windows/WebView2) runs on the main thread;
 	// closing the window terminates the application.

@@ -1,17 +1,28 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { t } from "../i18n";
 import KosyncDialog from "./KosyncDialog";
 
 vi.mock("../api/kosync", () => ({ fetchKosync: vi.fn(), setKosyncPassword: vi.fn() }));
+vi.mock("../api/appPasswords", () => ({
+  fetchAppPasswords: vi.fn(() => Promise.resolve({ passwords: [] })),
+  createAppPassword: vi.fn(),
+  deleteAppPassword: vi.fn(),
+}));
 import { fetchKosync, setKosyncPassword } from "../api/kosync";
+
+const wrap = (ui) => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
+};
 
 describe("KosyncDialog", () => {
   it("shows the setup steps and saves a device password", async () => {
     fetchKosync.mockResolvedValue({ enabled: false, login: "reader" });
     setKosyncPassword.mockResolvedValue({ enabled: true });
     const onClose = vi.fn();
-    render(<KosyncDialog onClose={onClose} />);
+    wrap(<KosyncDialog onClose={onClose} />);
     expect(await screen.findByText(t("kosync.off"))).toBeInTheDocument();
     expect(screen.getByText("reader")).toBeInTheDocument();
 
@@ -33,7 +44,7 @@ describe("KosyncDialog", () => {
   it("disables sync", async () => {
     fetchKosync.mockResolvedValue({ enabled: true, login: "reader" });
     setKosyncPassword.mockResolvedValue({ enabled: false });
-    render(<KosyncDialog onClose={() => {}} />);
+    wrap(<KosyncDialog onClose={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: t("kosync.disable") }));
     await waitFor(() => expect(screen.getByText(t("kosync.off"))).toBeInTheDocument());
     expect(setKosyncPassword).toHaveBeenCalledWith("");

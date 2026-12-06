@@ -101,7 +101,7 @@ func TestEnrichTransientNotCached(t *testing.T) {
 	if !res.Negative {
 		t.Error("all sources down -> negative response")
 	}
-	if _, cached := p.cache["3"]; cached {
+	if _, cached := p.cache.Get("3"); cached {
 		t.Error("transient failure must not be cached")
 	}
 }

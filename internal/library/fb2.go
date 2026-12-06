@@ -136,6 +136,9 @@ func ParseFB2(r io.Reader, withCover bool) (*FB2Meta, error) {
 					if err != nil {
 						return nil, fmt.Errorf("cover base64: %w", err)
 					}
+					if int64(len(data)) > maxBinaryBytes {
+						return nil, fmt.Errorf("cover size exceeds limit of %d bytes", maxBinaryBytes)
+					}
 					meta.Cover = data
 					meta.CoverMime = ctype
 					return meta, nil

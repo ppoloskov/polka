@@ -6,84 +6,95 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/vestigiumincaligne/polka/internal/auth"
 	"github.com/vestigiumincaligne/polka/internal/library"
+	"golang.org/x/sync/singleflight"
 )
-
-// readerCache keeps the last few parsed books in memory:
-// a reader navigates between chapters of one book, so there is no need to re-parse the file.
-type readerCache struct {
-	mu      sync.Mutex
-	entries map[int64]*library.FB2Text
-	order   []int64
-}
 
 const readerCacheSize = 8
 
+type readerCache struct {
+	entries *lru.Cache[int64, *library.FB2Text]
+	sf      singleflight.Group
+}
+
+func newReaderCache() *readerCache {
+	c, _ := lru.New[int64, *library.FB2Text](readerCacheSize)
+	return &readerCache{entries: c}
+}
+
 func (c *readerCache) get(id int64) *library.FB2Text {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.entries[id]
+	if c == nil || c.entries == nil {
+		return nil
+	}
+	v, _ := c.entries.Get(id)
+	return v
 }
 
 func (c *readerCache) put(id int64, text *library.FB2Text) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.entries == nil {
-		c.entries = make(map[int64]*library.FB2Text, readerCacheSize)
-	}
-	if _, exists := c.entries[id]; exists {
+	if c == nil || c.entries == nil {
 		return
 	}
-	for len(c.order) >= readerCacheSize {
-		delete(c.entries, c.order[0])
-		c.order = c.order[1:]
-	}
-	c.entries[id] = text
-	c.order = append(c.order, id)
+	c.entries.Add(id, text)
 }
 
-// bookText returns the parsed book (from the cache or from disk).
+func (c *readerCache) purge() {
+	if c != nil && c.entries != nil {
+		c.entries.Purge()
+	}
+}
+
 func (s *Server) bookText(r *http.Request, bookID int64) (*library.FB2Text, error) {
 	if text := s.reader.get(bookID); text != nil {
 		return text, nil
 	}
-	f, err := s.st.BookFile(r.Context(), bookID)
-	if err != nil {
-		return nil, err
-	}
-	imgURL := func(id string) string {
-		return fmt.Sprintf("/api/v1/read/%d/img/%s", bookID, id)
-	}
-	var text *library.FB2Text
-	if strings.EqualFold(f.Ext, "fb2") {
-		rc, size, openErr := s.lib.Open(f.Folder, f.File, f.Ext)
-		if openErr != nil {
-			return nil, openErr
+	v, err, _ := s.reader.sf.Do(strconv.FormatInt(bookID, 10), func() (any, error) {
+		if text := s.reader.get(bookID); text != nil {
+			return text, nil
 		}
-		defer rc.Close()
-		tee := &digestTee{}
-		text, err = library.ParseFB2Text(io.TeeReader(rc, tee), imgURL)
-		if err == nil {
-			// Parsing stops at <binary>; drain the rest for the file identity.
-			_, err = io.Copy(tee, rc)
-			if err == nil && tee.pos == size {
-				text.Digest = tee.digest()
-				err = s.st.SetBookDigest(r.Context(), text.Digest, bookID)
+		f, err := s.st.BookFile(r.Context(), bookID)
+		if err != nil {
+			return nil, err
+		}
+		imgURL := func(id string) string {
+			return fmt.Sprintf("/api/v1/read/%d/img/%s", bookID, url.PathEscape(id))
+		}
+		var text *library.FB2Text
+		if strings.EqualFold(f.Ext, "fb2") {
+			rc, size, openErr := s.lib.Open(f.Folder, f.File, f.Ext)
+			if openErr != nil {
+				return nil, openErr
 			}
+			defer rc.Close()
+			tee := &digestTee{}
+			text, err = library.ParseFB2Text(io.TeeReader(rc, tee), imgURL)
+			if err == nil {
+				_, err = io.Copy(tee, rc)
+				if err == nil && tee.pos == size {
+					text.Digest = tee.digest()
+					if derr := s.st.SetBookDigest(r.Context(), text.Digest, bookID); derr != nil {
+						s.log.Warn("save book digest", "book", bookID, "error", derr)
+					}
+				}
+			}
+		} else {
+			text, err = s.lib.Text(f.Folder, f.File, f.Ext, imgURL)
 		}
-	} else {
-		text, err = s.lib.Text(f.Folder, f.File, f.Ext, imgURL)
-	}
+		if err != nil {
+			return nil, err
+		}
+		s.reader.put(bookID, text)
+		return text, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	s.reader.put(bookID, text)
-	return text, nil
+	return v.(*library.FB2Text), nil
 }
 
 func (s *Server) readerBookID(w http.ResponseWriter, r *http.Request) (int64, bool) {
@@ -203,17 +214,12 @@ func (s *Server) handleReadImage(w http.ResponseWriter, r *http.Request) {
 		s.apiError(w, err)
 		return
 	}
-	data, mime, err := s.lib.Binary(f.Folder, f.File, f.Ext, imgID)
+	data, _, err := s.lib.Binary(f.Folder, f.File, f.Ext, imgID)
 	if err != nil {
 		s.apiError(w, err)
 		return
 	}
-	if mime == "" {
-		mime = "image/jpeg"
-	}
-	w.Header().Set("Content-Type", mime)
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	w.Write(data)
+	serveSafeImage(w, r, data, "private, max-age=86400")
 }
 
 // GET/POST /api/v1/read/{id}/progress — the user's reading position.

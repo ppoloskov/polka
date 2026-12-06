@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 )
 
 // User data state for syncing the desktop client with the server:
@@ -111,61 +113,65 @@ func (s *Service) ExportState(ctx context.Context, userID int64) (*SyncState, er
 // MergeState merges foreign state: progress and ratings — last-write-wins
 // by updated_at, lists — union (create missing ones, add books).
 func (s *Service) MergeState(ctx context.Context, userID int64, in *SyncState) error {
-	for _, p := range in.Progress {
-		if _, err := s.db.ExecContext(ctx, `
-			INSERT INTO reading_progress (user_id, book_id, chapter, position, overall, locator, revision, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-			ON CONFLICT (user_id, book_id) DO UPDATE SET
-				chapter = excluded.chapter, position = excluded.position,
-				overall = excluded.overall, locator = excluded.locator,
-				updated_at = excluded.updated_at, revision = reading_progress.revision+1
-			WHERE excluded.updated_at > reading_progress.updated_at`,
-			userID, p.BookID, p.Chapter, p.Position, p.Overall, p.Locator, p.UpdatedAt); err != nil {
-			return err
-		}
-	}
-
-	for _, r := range in.Ratings {
-		if r.Rating < 1 || r.Rating > 5 {
-			continue
-		}
-		if _, err := s.db.ExecContext(ctx, `
-			INSERT INTO book_ratings (user_id, book_id, rating, updated_at)
-			VALUES (?, ?, ?, ?)
-			ON CONFLICT (user_id, book_id) DO UPDATE SET
-				rating = excluded.rating, updated_at = excluded.updated_at
-			WHERE excluded.updated_at > book_ratings.updated_at`,
-			userID, r.BookID, r.Rating, r.UpdatedAt); err != nil {
-			return err
-		}
-	}
-
-	for _, ls := range in.Lists {
-		var listID int64
-		if ls.Builtin == BuiltinWishlist {
-			wl, err := s.Wishlist(ctx, userID)
-			if err != nil {
+	return withTx(ctx, s.db, func(tx *sql.Tx) error {
+		for _, p := range in.Progress {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO reading_progress (user_id, book_id, chapter, position, overall, locator, revision, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+				ON CONFLICT (user_id, book_id) DO UPDATE SET
+					chapter = excluded.chapter, position = excluded.position,
+					overall = excluded.overall, locator = excluded.locator,
+					updated_at = excluded.updated_at, revision = reading_progress.revision+1
+				WHERE excluded.updated_at > reading_progress.updated_at`,
+				userID, p.BookID, p.Chapter, p.Position, p.Overall, p.Locator, p.UpdatedAt); err != nil {
 				return err
 			}
-			listID = wl.ID
-		} else {
-			err := s.db.QueryRowContext(ctx,
-				`SELECT id FROM lists WHERE user_id = ? AND name = ?`, userID, ls.Name).Scan(&listID)
-			if err != nil {
-				created, cerr := s.CreateList(ctx, userID, ls.Name)
-				if cerr != nil {
-					return cerr
+		}
+
+		for _, r := range in.Ratings {
+			if r.Rating < 1 || r.Rating > 5 {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO book_ratings (user_id, book_id, rating, updated_at)
+				VALUES (?, ?, ?, ?)
+				ON CONFLICT (user_id, book_id) DO UPDATE SET
+					rating = excluded.rating, updated_at = excluded.updated_at
+				WHERE excluded.updated_at > book_ratings.updated_at`,
+				userID, r.BookID, r.Rating, r.UpdatedAt); err != nil {
+				return err
+			}
+		}
+
+		for _, ls := range in.Lists {
+			var listID int64
+			if ls.Builtin == BuiltinWishlist {
+				wl, err := wishlistTx(ctx, tx, userID)
+				if err != nil {
+					return err
 				}
-				listID = created.ID
+				listID = wl.ID
+			} else {
+				err := tx.QueryRowContext(ctx,
+					`SELECT id FROM lists WHERE user_id = ? AND name = ?`, userID, ls.Name).Scan(&listID)
+				if errors.Is(err, sql.ErrNoRows) {
+					created, cerr := createListTx(ctx, tx, userID, ls.Name)
+					if cerr != nil {
+						return cerr
+					}
+					listID = created.ID
+				} else if err != nil {
+					return err
+				}
+			}
+			for _, b := range ls.Books {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT OR IGNORE INTO list_books (list_id, book_id, added_at) VALUES (?, ?, ?)`,
+					listID, b.BookID, b.AddedAt); err != nil {
+					return err
+				}
 			}
 		}
-		for _, b := range ls.Books {
-			if _, err := s.db.ExecContext(ctx, `
-				INSERT OR IGNORE INTO list_books (list_id, book_id, added_at) VALUES (?, ?, ?)`,
-				listID, b.BookID, b.AddedAt); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+		return nil
+	})
 }

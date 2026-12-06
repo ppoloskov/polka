@@ -136,3 +136,17 @@ func TestFB2UnicodeAndWhitespace(t *testing.T) {
 		t.Fatal("code point offset at end rejected")
 	}
 }
+
+func TestFB2BareAmpersandAndExternalRel(t *testing.T) {
+	s := `<FictionBook xmlns:l="http://www.w3.org/1999/xlink"><body><section><p>Tom & Jerry &amp; Co <a l:href="https://example.com">link</a></p></section></body></FictionBook>`
+	b, err := ParseFB2Text(strings.NewReader(s), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.Chapters[0].HTML, "Tom &amp; Jerry &amp; Co") {
+		t.Errorf("bare ampersand corrupted: %s", b.Chapters[0].HTML)
+	}
+	if !strings.Contains(b.Chapters[0].HTML, `rel="noopener noreferrer"`) {
+		t.Errorf("external link missing noopener noreferrer: %s", b.Chapters[0].HTML)
+	}
+}

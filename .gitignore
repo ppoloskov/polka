@@ -9,3 +9,5 @@ android/app/build/
 android/.gradle/
 android/app/libs/*.aar
 android/app/libs/*.jar
+secret.key
+

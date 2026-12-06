@@ -230,3 +230,180 @@ func TestOpdsAuthorsSeriesAndToggle(t *testing.T) {
 		t.Errorf("opds after enable -> %d, want 200", code)
 	}
 }
+
+// 1x1 valid PNG (base64) for embedded FB2 cover testing.
+const testCoverPNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+const opdsRichFB2 = `<?xml version="1.0" encoding="UTF-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+<description>
+  <title-info>
+    <genre>prose_classic</genre>
+    <author><first-name>Лев</first-name><last-name>Толстой</last-name></author>
+    <book-title>Война и мир</book-title>
+    <annotation><p>Роман-эпопея о судьбах России в эпоху наполеоновских войн.</p><p>Классика мировой литературы.</p></annotation>
+    <coverpage><image l:href="#cover.png"/></coverpage>
+    <lang>ru</lang>
+  </title-info>
+  <publish-info>
+    <publisher>Эксмо</publisher>
+    <year>1869</year>
+    <isbn>978-5-04-000001-1</isbn>
+  </publish-info>
+</description>
+<body><section><p>Текст.</p></section></body>
+<binary id="cover.png" content-type="image/png">` + testCoverPNGBase64 + `</binary>
+</FictionBook>`
+
+func TestOpdsBookInfoCoverAnnotationAndCustomShelves(t *testing.T) {
+	ts, client, _ := newManageServer(t)
+
+	// Upload a rich FB2 with cover, annotation, publisher, year, ISBN, and genre.
+	resp := uploadFiles(t, client, ts.URL+"/admin/books/upload", map[string][]byte{
+		"voyna.fb2": []byte(opdsRichFB2),
+	}, nil)
+	var up map[string][]uploadResult
+	if err := json.NewDecoder(resp.Body).Decode(&up); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	bookID := up["results"][0].BookID
+
+	// Create a custom book shelf ("Избранное 2026") and add the book + wishlist.
+	resp = postJSON(t, client, ts.URL+"/api/v1/lists", map[string]any{"name": "Избранное 2026"})
+	var created struct {
+		List struct {
+			ID int64 `json:"id"`
+		} `json:"list"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	listID := created.List.ID
+	postJSON(t, client, ts.URL+"/api/v1/lists/"+itoa64(listID)+"/books", map[string]any{"bookId": bookID}).Body.Close()
+	postJSON(t, client, ts.URL+"/api/v1/books/"+itoa64(bookID)+"/wishlist", map[string]any{"add": true}).Body.Close()
+
+	// Create a second user to verify list ownership isolation in OPDS.
+	postJSON(t, client, ts.URL+"/admin/users", map[string]any{
+		"login": "reader2", "password": "password123", "role": "user",
+	}).Body.Close()
+
+	// Import a custom collection matching the uploaded book.
+	colJSON := `{"title":"Русская классика","description":"Главные романы","items":[{"title":"Война и мир","author":"Толстой Лев"}]}`
+	colReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/admin/collections/import", strings.NewReader(colJSON))
+	colReq.Header.Set("Content-Type", "application/json")
+	colResp, err := client.Do(colReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var colOut struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.NewDecoder(colResp.Body).Decode(&colOut); err != nil {
+		t.Fatal(err)
+	}
+	colResp.Body.Close()
+	if colOut.Slug == "" {
+		t.Fatal("collection import did not return slug")
+	}
+
+	plain := &http.Client{}
+	getAs := func(user, pass, path string) (int, string, http.Header) {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req.Header.Set("Accept-Language", "ru")
+		req.SetBasicAuth(user, pass)
+		r, err := plain.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		b, _ := io.ReadAll(r.Body)
+		return r.StatusCode, string(b), r.Header
+	}
+
+	// 1. Rich book info (annotation, publisher, language, issued, ISBN, genre category, cover links).
+	code, news, _ := getAs("admin", "secret123", "/opds/new")
+	if code != 200 {
+		t.Fatalf("GET /opds/new -> %d", code)
+	}
+	for _, want := range []string{
+		`xmlns:dc="http://purl.org/dc/terms/"`,
+		"<dc:language>ru</dc:language>",
+		"<dc:publisher>Эксмо</dc:publisher>",
+		"<dc:issued>1869</dc:issued>",
+		"<dc:identifier>urn:isbn:978-5-04-000001-1</dc:identifier>",
+		`term="prose_classic"`,
+		`label="Классическая проза"`,
+		`<summary type="text">`,
+		`<content type="html">`,
+		"Роман-эпопея о судьбах России в эпоху наполеоновских войн.",
+		"Классика мировой литературы.",
+		`rel="http://opds-spec.org/image"`,
+		`rel="http://opds-spec.org/image/thumbnail"`,
+		"/Images/covers/" + itoa64(bookID),
+	} {
+		if !strings.Contains(news, want) {
+			t.Errorf("/opds/new missing %q in:\n%s", want, news)
+		}
+	}
+
+	// Cover fetch via Basic Auth returns valid raster image with Content-Length.
+	code, _, hdr := getAs("admin", "secret123", "/Images/covers/"+itoa64(bookID))
+	if code != 200 || hdr.Get("Content-Type") != "image/png" || hdr.Get("Content-Length") == "" {
+		t.Errorf("cover fetch -> %d ct=%q cl=%q", code, hdr.Get("Content-Type"), hdr.Get("Content-Length"))
+	}
+
+	// 2. Root feed advertises both custom user shelves (/opds/lists) and collections (/opds/collections).
+	code, root, _ := getAs("admin", "secret123", "/opds")
+	if code != 200 {
+		t.Fatalf("GET /opds -> %d", code)
+	}
+	for _, want := range []string{"/opds/lists", "Мои полки", "/opds/collections", "Подборки"} {
+		if !strings.Contains(root, want) {
+			t.Errorf("/opds root missing %q", want)
+		}
+	}
+
+	// 3. User custom shelves navigation & acquisition feed.
+	code, listsFeed, _ := getAs("admin", "secret123", "/opds/lists")
+	if code != 200 {
+		t.Fatalf("GET /opds/lists -> %d", code)
+	}
+	for _, want := range []string{"Избранное 2026", "Хочу прочитать", "/opds/lists/" + itoa64(listID)} {
+		if !strings.Contains(listsFeed, want) {
+			t.Errorf("/opds/lists missing %q in:\n%s", want, listsFeed)
+		}
+	}
+
+	code, shelfBooks, _ := getAs("admin", "secret123", "/opds/lists/"+itoa64(listID))
+	if code != 200 {
+		t.Fatalf("GET /opds/lists/%d -> %d", listID, code)
+	}
+	for _, want := range []string{"Война и мир", "Роман-эпопея о судьбах России", "/Images/covers/" + itoa64(bookID)} {
+		if !strings.Contains(shelfBooks, want) {
+			t.Errorf("/opds/lists/%d missing %q", listID, want)
+		}
+	}
+
+	// Another user must NOT be able to read admin's private shelf.
+	if code, _, _ := getAs("reader2", "password123", "/opds/lists/"+itoa64(listID)); code != 404 {
+		t.Errorf("other user reading admin shelf -> %d, want 404", code)
+	}
+
+	// 4. Collections navigation & acquisition feed.
+	code, colsFeed, _ := getAs("admin", "secret123", "/opds/collections")
+	if code != 200 {
+		t.Fatalf("GET /opds/collections -> %d", code)
+	}
+	if !strings.Contains(colsFeed, "Русская классика") || !strings.Contains(colsFeed, "/opds/collections/"+url.PathEscape(colOut.Slug)) {
+		t.Errorf("/opds/collections missing collection:\n%s", colsFeed)
+	}
+	code, colBooks, _ := getAs("admin", "secret123", "/opds/collections/"+url.PathEscape(colOut.Slug))
+	if code != 200 {
+		t.Fatalf("GET /opds/collections/%s -> %d", colOut.Slug, code)
+	}
+	if !strings.Contains(colBooks, "Война и мир") || !strings.Contains(colBooks, "Роман-эпопея о судьбах России") {
+		t.Errorf("/opds/collections/%s missing book/annotation", colOut.Slug)
+	}
+}

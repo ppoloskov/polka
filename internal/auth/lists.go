@@ -66,11 +66,15 @@ func (s *Service) Lists(ctx context.Context, userID int64) ([]List, error) {
 }
 
 func (s *Service) CreateList(ctx context.Context, userID int64, name string) (*List, error) {
+	return createListTx(ctx, s.db, userID, name)
+}
+
+func createListTx(ctx context.Context, q dbtx, userID int64, name string) (*List, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, errors.New("list name is required")
 	}
-	res, err := s.db.ExecContext(ctx,
+	res, err := q.ExecContext(ctx,
 		`INSERT INTO lists (user_id, name) VALUES (?, ?)`, userID, name)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -84,8 +88,24 @@ func (s *Service) CreateList(ctx context.Context, userID int64, name string) (*L
 
 // Wishlist returns the user's built-in list, creating it if needed.
 func (s *Service) Wishlist(ctx context.Context, userID int64) (*List, error) {
+	var out *List
+	err := withTx(ctx, s.db, func(tx *sql.Tx) error {
+		l, err := wishlistTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		out = l
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func wishlistTx(ctx context.Context, q dbtx, userID int64) (*List, error) {
 	var l List
-	err := s.db.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		`SELECT id, name, builtin FROM lists WHERE user_id = ? AND builtin = ?`,
 		userID, BuiltinWishlist).Scan(&l.ID, &l.Name, &l.Builtin)
 	if err == nil {
@@ -94,14 +114,22 @@ func (s *Service) Wishlist(ctx context.Context, userID int64) (*List, error) {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO lists (user_id, name, builtin) VALUES (?, ?, ?)`,
-		userID, "Хочу прочитать", BuiltinWishlist)
-	if err != nil {
+	if _, err := q.ExecContext(ctx,
+		`INSERT OR IGNORE INTO lists (user_id, name, builtin) VALUES (?, ?, ?)`,
+		userID, "Хочу прочитать", BuiltinWishlist); err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
-	return &List{ID: id, Name: "Хочу прочитать", Builtin: BuiltinWishlist}, nil
+	if err := q.QueryRowContext(ctx,
+		`SELECT id, name, builtin FROM lists WHERE user_id = ? AND builtin = ?`,
+		userID, BuiltinWishlist).Scan(&l.ID, &l.Name, &l.Builtin); err != nil {
+		return nil, err
+	}
+	return &l, nil
+}
+
+// GetList returns a list owned by userID or ErrListNotFound.
+func (s *Service) GetList(ctx context.Context, userID, listID int64) (*List, error) {
+	return s.userList(ctx, userID, listID)
 }
 
 // userList checks that the list belongs to the user.

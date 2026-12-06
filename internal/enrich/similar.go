@@ -10,12 +10,10 @@ import (
 	"time"
 )
 
-// Similar books from external sources: FantLab (Russian-language,
-// open API) and TasteDive (international, requires a free key).
-
 const (
 	SourceFantLab   = "fantlab"
 	SourceTasteDive = "tastedive"
+	similarLimit    = 10
 )
 
 type SimilarBook struct {
@@ -35,25 +33,20 @@ type similarEntry struct {
 	FetchedAt time.Time     `json:"fetchedAt"`
 }
 
-// Similar returns similar books from the enabled sources (cached).
+type ISBNInfo struct {
+	Title  string
+	Author string
+}
+
 func (p *Provider) Similar(ctx context.Context, key, title, author string, cfg SimilarConfig) []SimilarBook {
-	p.mu.Lock()
-	if p.similar == nil {
-		p.loadSimilarCache()
-	}
-	if e, ok := p.similar[key]; ok && time.Since(e.FetchedAt) < successTTL {
-		p.mu.Unlock()
+	if e, ok := p.similar.Get(key); ok && time.Since(e.FetchedAt) < successTTL {
 		return e.Results
 	}
-	p.mu.Unlock()
-
 	var out []SimilarBook
 	transient := false
-
 	if cfg.FantLab {
 		if res, err := p.fantlabSimilar(ctx, title, author); err != nil {
 			transient = true
-			p.log("fantlab similar", err)
 		} else {
 			out = append(out, res...)
 		}
@@ -61,56 +54,56 @@ func (p *Provider) Similar(ctx context.Context, key, title, author string, cfg S
 	if cfg.TasteDive && cfg.TasteDiveKey != "" {
 		if res, err := p.tastediveSimilar(ctx, title, author, cfg.TasteDiveKey); err != nil {
 			transient = true
-			p.log("tastedive similar", err)
 		} else {
 			out = append(out, res...)
 		}
 	}
-
 	if transient && len(out) == 0 {
-		return out // network failures are not cached
+		return out
 	}
-	p.mu.Lock()
-	p.similar[key] = similarEntry{Results: out, FetchedAt: time.Now()}
+	p.similar.Add(key, similarEntry{Results: out, FetchedAt: time.Now()})
 	p.persistSimilarCache()
-	p.mu.Unlock()
 	return out
 }
 
 func (p *Provider) similarCachePath() string { return p.cachePath + ".similar" }
 
 func (p *Provider) loadSimilarCache() {
-	p.similar = map[string]similarEntry{}
 	data, err := os.ReadFile(p.similarCachePath())
 	if err != nil {
 		return
 	}
-	json.Unmarshal(data, &p.similar)
+	var m map[string]similarEntry
+	if json.Unmarshal(data, &m) == nil {
+		for k, v := range m {
+			p.similar.Add(k, v)
+		}
+	}
 }
 
 func (p *Provider) persistSimilarCache() {
-	data, err := json.Marshal(p.similar)
+	if p.cachePath == "" {
+		return
+	}
+	m := make(map[string]similarEntry, p.similar.Len())
+	for _, k := range p.similar.Keys() {
+		if v, ok := p.similar.Peek(k); ok {
+			m[k] = v
+		}
+	}
+	data, err := json.Marshal(m)
 	if err != nil {
 		return
 	}
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
 	tmp := p.similarCachePath() + ".tmp"
-	if os.WriteFile(tmp, data, 0o644) == nil {
-		os.Rename(tmp, p.similarCachePath())
+	if os.WriteFile(tmp, data, 0o600) == nil {
+		_ = os.Rename(tmp, p.similarCachePath())
 	}
 }
 
-func (p *Provider) log(msg string, err error) {
-	// The provider keeps no logger; similar-books failures are not critical.
-	_ = msg
-	_ = err
-}
-
-// --- FantLab ---
-
-const similarLimit = 10
-
 func (p *Provider) fantlabSimilar(ctx context.Context, title, author string) ([]SimilarBook, error) {
-	// 1. Find the work
 	body, err := p.get(ctx, p.FantLabBase+"/search-works?q="+url.QueryEscape(title), false)
 	if err != nil {
 		return nil, err
@@ -118,36 +111,28 @@ func (p *Provider) fantlabSimilar(ctx context.Context, title, author string) ([]
 	var search struct {
 		Matches []struct {
 			WorkID   json.Number `json:"work_id"`
-			RusName  string      `json:"rusname"`
-			Name     string      `json:"name"`
 			AutorRus string      `json:"autor_rusname"`
 			AllRus   string      `json:"all_autor_rusname"`
 		} `json:"matches"`
 	}
-	if err := json.Unmarshal(body, &search); err != nil {
+	if err := json.Unmarshal(body, &search); err != nil || len(search.Matches) == 0 {
 		return nil, err
 	}
-	if len(search.Matches) == 0 {
-		return nil, nil
-	}
-
-	// Prefer an author match (the last name occurs in the FantLab author name).
 	pick := search.Matches[0]
-	if author != "" {
-		last := strings.Fields(author)[0]
+	if fields := strings.Fields(author); len(fields) > 0 {
+		last := strings.ToLower(fields[0])
 		for _, m := range search.Matches {
-			if strings.Contains(strings.ToLower(m.AllRus+m.AutorRus), strings.ToLower(last)) {
+			if strings.Contains(strings.ToLower(m.AllRus+m.AutorRus), last) {
 				pick = m
 				break
 			}
 		}
 	}
-	if pick.WorkID.String() == "" || pick.WorkID.String() == "0" {
+	wid := pick.WorkID.String()
+	if wid == "" || wid == "0" {
 		return nil, nil
 	}
-
-	// 2. Similar works
-	body, err = p.get(ctx, p.FantLabBase+"/work/"+pick.WorkID.String()+"/similars", false)
+	body, err = p.get(ctx, p.FantLabBase+"/work/"+url.PathEscape(wid)+"/similars", false)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +140,6 @@ func (p *Provider) fantlabSimilar(ctx context.Context, title, author string) ([]
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
-
 	var out []SimilarBook
 	for _, item := range raw {
 		name, _ := item["rusname"].(string)
@@ -181,19 +165,18 @@ func (p *Provider) fantlabSimilar(ctx context.Context, title, author string) ([]
 	return out, nil
 }
 
-// --- Resolving ISBN -> title+author (for ISBN search) ---
-
-type ISBNInfo struct {
-	Title  string
-	Author string
-}
-
-// ResolveISBN identifies a book by ISBN: Open Library, then Google Books.
 func (p *Provider) ResolveISBN(ctx context.Context, isbn string) (*ISBNInfo, error) {
-	if info, err := p.isbnOpenLibrary(ctx, isbn); err == nil && info != nil {
-		return info, nil
+	if cached, ok := p.isbn.Get(isbn); ok {
+		return cached, nil
 	}
-	return p.isbnGoogle(ctx, isbn)
+	info, err := p.isbnOpenLibrary(ctx, isbn)
+	if err != nil || info == nil {
+		info, err = p.isbnGoogle(ctx, isbn)
+	}
+	if err == nil && info != nil {
+		p.isbn.Add(isbn, info)
+	}
+	return info, err
 }
 
 func (p *Provider) isbnOpenLibrary(ctx context.Context, isbn string) (*ISBNInfo, error) {
@@ -240,13 +223,8 @@ func (p *Provider) isbnGoogle(ctx context.Context, isbn string) (*ISBNInfo, erro
 	return info, nil
 }
 
-// --- TasteDive ---
-
 func (p *Provider) tastediveSimilar(ctx context.Context, title, author, apiKey string) ([]SimilarBook, error) {
-	q := title
-	if author != "" {
-		q = title + " " + author
-	}
+	q := strings.TrimSpace(title + " " + author)
 	u := fmt.Sprintf("%s/api/similar?type=book&limit=%d&k=%s&q=%s",
 		p.TasteDiveBase, similarLimit, url.QueryEscape(apiKey), url.QueryEscape("book:"+q))
 	body, err := p.get(ctx, u, false)
@@ -266,10 +244,9 @@ func (p *Provider) tastediveSimilar(ctx context.Context, title, author, apiKey s
 	}
 	var out []SimilarBook
 	for _, r := range data.Similar.Results {
-		if r.Type != "book" || r.Name == "" {
-			continue
+		if r.Type == "book" && r.Name != "" {
+			out = append(out, SimilarBook{Title: r.Name, Source: SourceTasteDive})
 		}
-		out = append(out, SimilarBook{Title: r.Name, Source: SourceTasteDive})
 	}
 	return out, nil
 }

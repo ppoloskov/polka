@@ -6,7 +6,10 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -36,17 +39,47 @@ type KosyncProgress struct {
 	Timestamp  int64 // unix seconds, server-side
 }
 
+const kosyncHashPrefix = "sha256:"
+
 func kosyncKeySetting(userID int64) string { return fmt.Sprintf("kosync_key:%d", userID) }
 
-// KosyncKey returns the user's device key (an MD5 hex of the password
-// entered on the device); empty means sync is not set up.
+// HashKosyncKey hashes a KOReader MD5 hex device key for storage.
+func HashKosyncKey(md5Hex string) string {
+	norm := strings.ToLower(strings.TrimSpace(md5Hex))
+	if norm == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(norm))
+	return kosyncHashPrefix + hex.EncodeToString(sum[:])
+}
+
+// KosyncKey returns the user's stored device key value (hashed or legacy raw);
+// empty means sync is not set up.
 func (s *Service) KosyncKey(ctx context.Context, userID int64) string {
 	return s.GetSetting(ctx, kosyncKeySetting(userID), "")
 }
 
-// SetKosyncKey stores the device key; an empty key disables sync.
+// SetKosyncKey stores the hashed device key; an empty key disables sync.
 func (s *Service) SetKosyncKey(ctx context.Context, userID int64, key string) error {
+	if key != "" && !strings.HasPrefix(key, kosyncHashPrefix) {
+		key = HashKosyncKey(key)
+	}
 	return s.SetSetting(ctx, kosyncKeySetting(userID), key)
+}
+
+// VerifyKosyncKey checks md5Hex against the stored device key, supporting both
+// "sha256:..." hashes and legacy raw 32-hex keys.
+func (s *Service) VerifyKosyncKey(ctx context.Context, userID int64, md5Hex string) bool {
+	stored := s.KosyncKey(ctx, userID)
+	norm := strings.ToLower(strings.TrimSpace(md5Hex))
+	if stored == "" || norm == "" {
+		return false
+	}
+	if strings.HasPrefix(stored, kosyncHashPrefix) {
+		want := HashKosyncKey(norm)
+		return subtle.ConstantTimeCompare([]byte(stored), []byte(want)) == 1
+	}
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(stored)), []byte(norm)) == 1
 }
 
 // GetByLogin finds an active (not disabled) user by login.

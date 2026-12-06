@@ -1,9 +1,11 @@
-name: CI
+name: CI Verification
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 # nodynamic: JPEG XL covers decode via the pure-Go wazero backend (no
 # purego/CGO), keeping the build CGO-free on every target.
@@ -11,8 +13,8 @@ env:
   GOFLAGS: -tags=nodynamic
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  verify:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -34,11 +36,20 @@ jobs:
         with:
           go-version: "1.26"
 
-      - name: Test
-        run: go test ./...
+      - name: Check Go formatting
+        run: test -z "$(gofmt -l cmd internal collections)"
 
       - name: Vet
         run: go vet ./...
 
-      - name: Build
-        run: go build -trimpath -o bin/polka ./cmd/polka
+      - name: Test (with race detector)
+        run: go test -race -count=1 ./...
+
+      - name: Pure-Go Linux cross-builds (amd64, arm64)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o /dev/null ./cmd/polka
+          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o /dev/null ./cmd/polka
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o /dev/null ./cmd/polka-desktop
+          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o /dev/null ./cmd/polka-desktop

@@ -1,65 +1,35 @@
-import { getLang } from "../i18n";
-import api from "./api";
-
-const postForm = async (path, formData) => {
-  const res = await fetch(api.buildUrl(path), {
-    method: "POST",
-    credentials: "include",
-    headers: { "X-Polka-Lang": getLang() },
-    body: formData,
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    const err = new Error(text || `Request failed: ${res.status}`);
-    err.status = res.status;
-    throw err;
-  }
-  return res.json();
-};
-
-const post = async (path) => {
-  const res = await fetch(api.buildUrl(path), { method: "POST", credentials: "include", headers: { "X-Polka-Lang": getLang() } });
-  if (!res.ok) {
-    const err = new Error(`Request failed: ${res.status}`);
-    err.status = res.status;
-    throw err;
-  }
-  return res.json();
-};
+import { apiFetch, buildUrl, getJson, postJson } from "./api";
 
 export const uploadBooks = (files, { force = false } = {}) => {
   const fd = new FormData();
   for (const f of files) fd.append("files", f);
   if (force) fd.append("force", "1");
-  return postForm("admin/books/upload", fd);
+  return apiFetch("admin/books/upload", { method: "POST", body: fd });
 };
 
-export const deleteBook = (id) => post(`admin/books/${id}/delete`);
-export const restoreBook = (id) => post(`admin/books/${id}/restore`);
+export const deleteBook = (id) =>
+  apiFetch(`admin/books/${id}/delete`, { method: "POST" });
+
+export const restoreBook = (id) =>
+  apiFetch(`admin/books/${id}/restore`, { method: "POST" });
 
 export const importInpx = ({ file, path, replace } = {}) => {
   const fd = new FormData();
   if (file) fd.append("file", file);
   if (path) fd.append("path", path);
   if (replace) fd.append("replace", "1");
-  return postForm("admin/import/inpx", fd);
+  return apiFetch("admin/import/inpx", { method: "POST", body: fd });
 };
 
-export const importStatus = () => api.getJson("admin/import/status");
+export const importStatus = ({ signal } = {}) =>
+  getJson("admin/import/status", { signal });
 
-export const exportUrl = (ids) => api.buildUrl(`Images/export?ids=${ids.join(",")}`);
+export const exportUrl = (ids) => buildUrl(`Images/export?ids=${ids.join(",")}`);
 
-export const fetchSettings = () => api.getJson("admin/settings");
+export const fetchSettings = ({ signal } = {}) =>
+  getJson("admin/settings", { signal });
 
-export const testSmtp = () => post("admin/smtp/test");
+export const testSmtp = () =>
+  apiFetch("admin/smtp/test", { method: "POST" });
 
-export const saveSettings = async (settings) => {
-  const res = await fetch(api.buildUrl("admin/settings"), {
-    method: "POST",
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(settings),
-  });
-  if (!res.ok) throw new Error(`Request failed: ${res.status}`);
-  return res.json();
-};
+export const saveSettings = (settings) => postJson("admin/settings", settings);

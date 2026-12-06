@@ -3,12 +3,16 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/vestigiumincaligne/polka/internal/config"
 )
 
 func TestSecurityHeaders(t *testing.T) {
-	h := securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	cfg := &config.Config{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}
+	h := securityHeaders(cfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	req := httptest.NewRequest("GET", "https://x/", nil)
 	req.Header.Set("X-Forwarded-Proto", "https")
 	rec := httptest.NewRecorder()
@@ -18,11 +22,14 @@ func TestSecurityHeaders(t *testing.T) {
 			t.Errorf("missing %s", hdr)
 		}
 	}
-	// HSTS must not be sent over plain http
+	// HSTS must not be sent over plain http (even with spoofed X-Forwarded-Proto from untrusted IP)
+	spoof := httptest.NewRequest("GET", "http://x/", nil)
+	spoof.RemoteAddr = "203.0.113.10:1234"
+	spoof.Header.Set("X-Forwarded-Proto", "https")
 	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, httptest.NewRequest("GET", "http://x/", nil))
+	h.ServeHTTP(rec2, spoof)
 	if rec2.Header().Get("Strict-Transport-Security") != "" {
-		t.Error("HSTS sent over http")
+		t.Error("HSTS sent over http from untrusted proxy")
 	}
 }
 

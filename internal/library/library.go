@@ -1,5 +1,5 @@
 // Package library — access to book files: archives (zip/7z) and folders
-// inside the library root, plus cover and FB2 metadata extraction.
+// inside the library root, plus cover and FB2/EPUB/TXT extraction.
 package library
 
 import (
@@ -7,23 +7,46 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bodgit/sevenzip"
+	lru "github.com/hashicorp/golang-lru/v2"
+	"golang.org/x/sync/singleflight"
 )
 
 var ErrNoFile = errors.New("book file not found")
 
-type Library struct {
-	root string
+const (
+	coverCacheSize        = 512
+	metaCacheSize         = 2048
+	archivePoolSize       = 32
+	epubCacheSize         = 8
+	maxBookBytes    int64 = 64 << 20
+	maxBinaryBytes  int64 = 16 << 20
+	maxDepth              = 256
+)
 
-	mu     sync.Mutex
-	covers map[int64]coverEntry // bounded cover cache
+type Library struct {
+	root          string
+	coverCacheDir string
+
+	mu          sync.Mutex
+	rootFS      *os.Root
+	archivePool *lru.Cache[string, *cachedArchive]
+	epubCache   *lru.Cache[string, []byte]
+	covers      *lru.Cache[int64, coverEntry]
+	metaCache   *lru.Cache[string, *FB2Meta]
+	sf          singleflight.Group
+	metaSF      singleflight.Group
 }
 
 type coverEntry struct {
@@ -31,21 +54,155 @@ type coverEntry struct {
 	mime string
 }
 
-const coverCacheSize = 512
+type archiveEntry struct {
+	name string
+	size int64
+	open func() (io.ReadCloser, error)
+}
+
+// cachedArchive keeps an opened ZIP/7z file and an O(1) entry lookup table.
+type cachedArchive struct {
+	file    *os.File
+	size    int64
+	modTime time.Time
+	byExact map[string]archiveEntry // lowercase full name -> entry
+	byStem  map[string]archiveEntry // lowercase basename without ext -> entry
+	sample  []string
+	total   int
+
+	mu      sync.Mutex // guards refs/evicted AND serializes 7z/zip ReaderAt opens
+	refs    int
+	evicted bool
+}
+
+func (a *cachedArchive) acquire() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.evicted {
+		return false
+	}
+	a.refs++
+	return true
+}
+
+func (a *cachedArchive) release() {
+	a.mu.Lock()
+	a.refs--
+	shouldClose := a.evicted && a.refs == 0
+	a.mu.Unlock()
+	if shouldClose && a.file != nil {
+		_ = a.file.Close()
+	}
+}
+
+func (a *cachedArchive) markEvicted() {
+	a.mu.Lock()
+	a.evicted = true
+	shouldClose := a.refs == 0
+	a.mu.Unlock()
+	if shouldClose && a.file != nil {
+		_ = a.file.Close()
+	}
+}
+
+type refReadCloser struct {
+	io.ReadCloser
+	arch *cachedArchive
+	once sync.Once
+}
+
+func (r *refReadCloser) Close() error {
+	err := r.ReadCloser.Close()
+	r.once.Do(r.arch.release)
+	return err
+}
 
 func New(root string) *Library {
 	if root == "" {
 		return nil
 	}
-	return &Library{root: root, covers: make(map[int64]coverEntry, coverCacheSize)}
+	covers, _ := lru.New[int64, coverEntry](coverCacheSize)
+	metas, _ := lru.New[string, *FB2Meta](metaCacheSize)
+	epubs, _ := lru.New[string, []byte](epubCacheSize)
+	pool, _ := lru.NewWithEvict[string, *cachedArchive](archivePoolSize, func(_ string, a *cachedArchive) {
+		a.markEvicted()
+	})
+	rootFS, _ := os.OpenRoot(root)
+	return &Library{root: root, rootFS: rootFS, covers: covers, metaCache: metas, epubCache: epubs, archivePool: pool}
 }
 
-// Health describes the state of the library root: whether it exists and how
-// many top-level entries it has. Safe to call on a nil Library.
+// SetCoverCacheDir enables persistent on-disk caching for transcoded JXL->JPEG covers.
+func (l *Library) SetCoverCacheDir(dir string) {
+	if l == nil || dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err == nil {
+		l.mu.Lock()
+		l.coverCacheDir = dir
+		l.mu.Unlock()
+	}
+}
+
+// Close releases the root directory handle and all pooled archive handles.
+func (l *Library) Close() error {
+	if l == nil {
+		return nil
+	}
+	if l.archivePool != nil {
+		l.archivePool.Purge()
+	}
+	if l.epubCache != nil {
+		l.epubCache.Purge()
+	}
+	l.mu.Lock()
+	r := l.rootFS
+	l.rootFS = nil
+	l.mu.Unlock()
+	if r != nil {
+		return r.Close()
+	}
+	return nil
+}
+
+func (l *Library) ensureRoot() (*os.Root, error) {
+	if l == nil {
+		return nil, ErrNoFile
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.rootFS != nil {
+		return l.rootFS, nil
+	}
+	r, err := os.OpenRoot(l.root)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrNoFile, err)
+	}
+	l.rootFS = r
+	return r, nil
+}
+
+func relPath(folder string) string {
+	if folder == "" {
+		return "."
+	}
+	return filepath.Clean(filepath.FromSlash(folder))
+}
+
+func boundedReadAll(r io.Reader, max int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, fmt.Errorf("entry size exceeds limit of %d bytes", max)
+	}
+	return data, nil
+}
+
 type Health struct {
 	Root    string `json:"root"`
 	Exists  bool   `json:"exists"`
-	Entries int    `json:"entries"` // top-level entries (0 = empty)
+	Entries int    `json:"entries"`
 }
 
 func (l *Library) Health() Health {
@@ -62,55 +219,57 @@ func (l *Library) Health() Health {
 	return h
 }
 
-// HasArchive reports whether the archive (or folder) for a catalog folder
-// reference exists on disk under the library root. Used to verify that the
-// collection actually lives where the server looks for it.
 func (l *Library) HasArchive(folder string) bool {
 	if l == nil || !pathInside(l.root, folder) {
 		return false
 	}
-	path := filepath.Join(l.root, filepath.FromSlash(folder))
-	for _, ap := range archiveCandidates(path) {
-		if _, err := os.Stat(ap); err == nil {
+	rootFS, err := l.ensureRoot()
+	if err != nil {
+		return false
+	}
+	rel := relPath(folder)
+	for _, ap := range archiveCandidates(rel) {
+		if _, err := rootFS.Stat(ap); err == nil {
 			return true
 		}
 	}
 	return false
 }
 
-// Open returns the contents of a book file: folder is an archive or a
-// subfolder in the library root, the file name is file + "." + ext.
+// Open returns the contents of a book file (from a subfolder or a pooled ZIP/7z archive).
 func (l *Library) Open(folder, file, ext string) (io.ReadCloser, int64, error) {
 	name := file + "." + ext
-	// Stay inside the root: folder/file come from catalog metadata
-	// (including an imported inpx), so "../" must not let anything read
-	// files outside the collection.
 	if !pathInside(l.root, folder) || strings.ContainsAny(name, `/\`) {
 		return nil, 0, fmt.Errorf("%w: %s/%s", ErrNoFile, folder, name)
 	}
-	path := filepath.Join(l.root, filepath.FromSlash(folder))
+	rootFS, err := l.ensureRoot()
+	if err != nil {
+		return nil, 0, err
+	}
+	rel := relPath(folder)
 
-	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
-		f, err := os.Open(filepath.Join(path, name))
+	if fi, err := rootFS.Stat(rel); err == nil && fi.IsDir() {
+		f, err := rootFS.Open(filepath.Join(rel, name))
 		if err != nil {
 			return nil, 0, fmt.Errorf("%w: %s/%s", ErrNoFile, folder, name)
 		}
 		fi, err := f.Stat()
-		if err != nil {
+		if err != nil || fi.IsDir() {
 			f.Close()
-			return nil, 0, err
+			return nil, 0, fmt.Errorf("%w: %s/%s", ErrNoFile, folder, name)
+		}
+		if strings.EqualFold(ext, "epub") {
+			return unwrapEPUB(f, fi.Size())
 		}
 		return f, fi.Size(), nil
 	}
 
-	// Book archive. inpx often names the archive .zip while the file on
-	// disk is .7z (Flibusta dumps), so we try both extensions.
 	var tried []string
-	for _, ap := range archiveCandidates(path) {
-		rc, size, err := openFromArchive(ap, name)
+	for _, ap := range archiveCandidates(rel) {
+		rc, size, err := l.openFromArchive(rootFS, ap, name)
 		if err == nil {
 			if strings.EqualFold(ext, "epub") {
-				return unwrapEPUB(rc) // Flibusta dumps pack epub as 7z
+				return unwrapEPUB(rc, size)
 			}
 			return rc, size, nil
 		}
@@ -119,61 +278,164 @@ func (l *Library) Open(folder, file, ext string) (io.ReadCloser, int64, error) {
 	return nil, 0, fmt.Errorf("%w: %q — %s", ErrNoFile, name, strings.Join(tried, "; "))
 }
 
-// unwrapEPUB normalizes an epub: in Flibusta dumps the .epub file is itself
-// a 7z archive (the epub files live under a subfolder). We repack it into a
-// regular zip-epub so everything downstream (reading, cover, download) works
-// like a normal epub. A regular zip-epub is returned as is.
-func unwrapEPUB(rc io.ReadCloser) (io.ReadCloser, int64, error) {
-	data, err := io.ReadAll(rc)
-	rc.Close()
+func (l *Library) getArchive(rootFS *os.Root, rel string) (*cachedArchive, error) {
+	if a, ok := l.archivePool.Get(rel); ok {
+		if fi, err := rootFS.Stat(rel); err == nil && fi.Size() == a.size && fi.ModTime().Equal(a.modTime) {
+			if a.acquire() {
+				return a, nil
+			}
+		} else {
+			l.archivePool.Remove(rel)
+		}
+	}
+	f, err := rootFS.Open(rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("not on disk")
+		}
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		f.Close()
+		return nil, fmt.Errorf("not an archive")
+	}
+	arch := &cachedArchive{
+		file:    f,
+		size:    fi.Size(),
+		modTime: fi.ModTime(),
+		byExact: make(map[string]archiveEntry),
+		byStem:  make(map[string]archiveEntry),
+	}
+	addEntry := func(e archiveEntry) {
+		arch.total++
+		if len(arch.sample) < 5 {
+			arch.sample = append(arch.sample, e.name)
+		}
+		low := strings.ToLower(e.name)
+		arch.byExact[low] = e
+		stem := strings.ToLower(strings.TrimSuffix(filepath.Base(e.name), filepath.Ext(e.name)))
+		if _, exists := arch.byStem[stem]; !exists {
+			arch.byStem[stem] = e
+		}
+	}
+	if strings.EqualFold(filepath.Ext(rel), ".7z") {
+		zr, err := sevenzip.NewReader(f, fi.Size())
+		if err != nil {
+			f.Close()
+			return nil, fmt.Errorf("not a valid 7z: %v", err)
+		}
+		for _, entry := range zr.File {
+			e := entry
+			addEntry(archiveEntry{name: e.Name, size: int64(e.UncompressedSize), open: e.Open})
+		}
+	} else {
+		zr, err := zip.NewReader(f, fi.Size())
+		if err != nil {
+			f.Close()
+			return nil, fmt.Errorf("not a valid zip: %v", err)
+		}
+		for _, entry := range zr.File {
+			e := entry
+			addEntry(archiveEntry{name: e.Name, size: int64(e.UncompressedSize64), open: e.Open})
+		}
+	}
+	arch.refs = 1
+	l.archivePool.Add(rel, arch)
+	return arch, nil
+}
+
+func (l *Library) openFromArchive(rootFS *os.Root, rel, name string) (io.ReadCloser, int64, error) {
+	arch, err := l.getArchive(rootFS, rel)
 	if err != nil {
 		return nil, 0, err
 	}
-	if len(data) >= 6 && data[0] == 0x37 && data[1] == 0x7A && data[2] == 0xBC && data[3] == 0xAF {
+	entry, ok := arch.byExact[strings.ToLower(name)]
+	if !ok {
+		entry, ok = arch.byExact[strings.ToLower(entryStem(name))]
+	}
+	if !ok {
+		arch.release()
+		return nil, 0, fmt.Errorf("entry %q not found among %d entries (e.g. %s)", name, arch.total, strings.Join(arch.sample, ", "))
+	}
+	rc, err := entry.open()
+	if err != nil {
+		arch.release()
+		return nil, 0, err
+	}
+	return &refReadCloser{ReadCloser: rc, arch: arch}, entry.size, nil
+}
+
+type multiReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func unwrapEPUB(rc io.ReadCloser, size int64) (io.ReadCloser, int64, error) {
+	var magic [6]byte
+	n, err := io.ReadFull(rc, magic[:])
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		rc.Close()
+		return nil, 0, err
+	}
+	prefix := magic[:n]
+	if bytes.Equal(prefix, []byte{0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C}) {
+		rest, err := boundedReadAll(rc, maxBookBytes-int64(len(prefix)))
+		rc.Close()
+		if err != nil {
+			return nil, 0, err
+		}
+		data := append(append(make([]byte, 0, len(prefix)+len(rest)), prefix...), rest...)
 		repacked, err := sevenZToEpub(data)
 		if err != nil {
 			return nil, 0, fmt.Errorf("unwrap epub 7z: %w", err)
 		}
-		data = repacked
+		return io.NopCloser(bytes.NewReader(repacked)), int64(len(repacked)), nil
 	}
-	return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
+	return &multiReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix), rc), Closer: rc}, size, nil
 }
 
-// sevenZToEpub repacks a 7z-packed epub into a standard zip-epub, stripping
-// the common folder prefix and writing mimetype first (uncompressed).
+func isSafeArchivePath(name string) bool {
+	if name == "" {
+		return false
+	}
+	norm := strings.ReplaceAll(name, "\\", "/")
+	if strings.HasPrefix(norm, "/") || path.IsAbs(norm) {
+		return false
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	clean := path.Clean(norm)
+	return clean != ".." && !strings.HasPrefix(clean, "../")
+}
+
 func sevenZToEpub(data []byte) ([]byte, error) {
 	zr, err := sevenzip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, err
 	}
-
-	// Common prefix: files live under "<book name>/...". Compute it only
-	// from entries that contain a slash — the bare folder entry
-	// "<book name>" without a slash would otherwise reset the prefix to
-	// empty (sevenzip does not always flag it as a directory).
-	prefix := ""
-	prefixSet := false
+	prefix, prefixSet := "", false
 	for _, e := range zr.File {
-		i := strings.IndexByte(e.Name, '/')
-		if i < 0 {
-			continue
-		}
-		p := e.Name[:i+1]
-		if !prefixSet {
-			prefix, prefixSet = p, true
-		} else if p != prefix {
-			prefix = ""
-			break
+		if i := strings.IndexByte(e.Name, '/'); i >= 0 {
+			p := e.Name[:i+1]
+			if !prefixSet {
+				prefix, prefixSet = p, true
+			} else if p != prefix {
+				prefix = ""
+				break
+			}
 		}
 	}
-
 	type entry struct {
 		name string
 		data []byte
 	}
 	var entries []entry
+	var totalBytes int64
 	for _, e := range zr.File {
-		// The bare folder entry (the prefix without a slash) is dropped here.
 		if prefix != "" && !strings.HasPrefix(e.Name, prefix) {
 			continue
 		}
@@ -181,23 +443,24 @@ func sevenZToEpub(data []byte) ([]byte, error) {
 		if name == "" || strings.HasSuffix(name, "/") {
 			continue
 		}
+		if !isSafeArchivePath(e.Name) || !isSafeArchivePath(name) {
+			return nil, fmt.Errorf("unsafe archive entry path %q", e.Name)
+		}
 		erc, err := e.Open()
 		if err != nil {
 			return nil, err
 		}
-		b, err := io.ReadAll(erc)
+		b, err := boundedReadAll(erc, maxBookBytes-totalBytes)
 		erc.Close()
 		if err != nil {
 			return nil, err
 		}
+		totalBytes += int64(len(b))
 		entries = append(entries, entry{name, b})
 	}
-
-	// mimetype must come first and uncompressed, otherwise the epub is invalid.
 	sort.SliceStable(entries, func(i, j int) bool {
 		return entries[i].name == "mimetype" && entries[j].name != "mimetype"
 	})
-
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	for _, e := range entries {
@@ -219,109 +482,22 @@ func sevenZToEpub(data []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// archiveCandidates returns possible archive paths: the path itself and the
-// variant with .zip↔.7z swapped (in case inpx and disk disagree).
-func archiveCandidates(path string) []string {
-	out := []string{path}
-	base := path
-	if e := strings.ToLower(filepath.Ext(path)); e == ".zip" || e == ".7z" {
-		base = strings.TrimSuffix(path, filepath.Ext(path))
+func archiveCandidates(p string) []string {
+	out := []string{p}
+	base := p
+	if e := strings.ToLower(filepath.Ext(p)); e == ".zip" || e == ".7z" {
+		base = strings.TrimSuffix(p, filepath.Ext(p))
 	}
-	// Always try both extensions: inpx may name a .zip, a .7z or even a
-	// name with no extension, while the file on disk is the other variant.
 	for _, e := range []string{".7z", ".zip"} {
-		if c := base + e; c != path {
+		if c := base + e; c != p {
 			out = append(out, c)
 		}
 	}
 	return out
 }
 
-// entryStem drops the extension: "794546.fb2" → "794546".
-func entryStem(name string) string {
-	return strings.TrimSuffix(name, filepath.Ext(name))
-}
+func entryStem(name string) string { return strings.TrimSuffix(name, filepath.Ext(name)) }
 
-// openFromArchive extracts file name from archive path (zip or 7z).
-func openFromArchive(path, name string) (io.ReadCloser, int64, error) {
-	if _, err := os.Stat(path); err != nil {
-		return nil, 0, fmt.Errorf("not on disk")
-	}
-	if strings.EqualFold(filepath.Ext(path), ".7z") {
-		return open7z(path, name)
-	}
-	zr, err := zip.OpenReader(path)
-	if err != nil {
-		return nil, 0, fmt.Errorf("not a valid zip: %v", err)
-	}
-	// Exact match takes priority; the bare id (an extensionless entry) is a
-	// fallback for optimized Flibusta dumps, where books are named by id
-	// without ".fb2". Matching against the stem (not just any prefix) keeps
-	// a cover "<id>.jpg" from being mistaken for the book.
-	stem := entryStem(name)
-	var cand *zip.File
-	names := make([]string, 0, len(zr.File))
-	for _, entry := range zr.File {
-		if strings.EqualFold(entry.Name, name) {
-			rc, err := entry.Open()
-			if err != nil {
-				zr.Close()
-				return nil, 0, err
-			}
-			return &zipEntryReader{rc: rc, zr: zr}, int64(entry.UncompressedSize64), nil
-		}
-		if cand == nil && strings.EqualFold(entry.Name, stem) {
-			cand = entry
-		}
-		names = append(names, entry.Name)
-	}
-	if cand != nil {
-		rc, err := cand.Open()
-		if err != nil {
-			zr.Close()
-			return nil, 0, err
-		}
-		return &zipEntryReader{rc: rc, zr: zr}, int64(cand.UncompressedSize64), nil
-	}
-	zr.Close()
-	return nil, 0, entryNotFound(name, names)
-}
-
-func open7z(path, name string) (io.ReadCloser, int64, error) {
-	zr, err := sevenzip.OpenReader(path)
-	if err != nil {
-		return nil, 0, fmt.Errorf("not a valid 7z: %v", err)
-	}
-	stem := entryStem(name)
-	var cand *sevenzip.File
-	names := make([]string, 0, len(zr.File))
-	for _, entry := range zr.File {
-		if strings.EqualFold(entry.Name, name) {
-			rc, err := entry.Open()
-			if err != nil {
-				zr.Close()
-				return nil, 0, err
-			}
-			return &sevenzEntryReader{rc: rc, zr: zr}, int64(entry.UncompressedSize), nil
-		}
-		if cand == nil && strings.EqualFold(entry.Name, stem) {
-			cand = entry
-		}
-		names = append(names, entry.Name)
-	}
-	if cand != nil {
-		rc, err := cand.Open()
-		if err != nil {
-			zr.Close()
-			return nil, 0, err
-		}
-		return &sevenzEntryReader{rc: rc, zr: zr}, int64(cand.UncompressedSize), nil
-	}
-	zr.Close()
-	return nil, 0, entryNotFound(name, names)
-}
-
-// entryNotFound builds a diagnostic message with sample entry names.
 func entryNotFound(want string, names []string) error {
 	sample := names
 	if len(sample) > 5 {
@@ -330,20 +506,6 @@ func entryNotFound(want string, names []string) error {
 	return fmt.Errorf("entry %q not found among %d entries (e.g. %s)", want, len(names), strings.Join(sample, ", "))
 }
 
-type sevenzEntryReader struct {
-	rc io.ReadCloser
-	zr *sevenzip.ReadCloser
-}
-
-func (z *sevenzEntryReader) Read(p []byte) (int, error) { return z.rc.Read(p) }
-
-func (z *sevenzEntryReader) Close() error {
-	z.rc.Close()
-	return z.zr.Close()
-}
-
-// pathInside checks that root/rel stays under root after cleaning,
-// rejecting "../" and absolute components.
 func pathInside(root, rel string) bool {
 	full := filepath.Join(root, filepath.FromSlash(rel))
 	r, err := filepath.Rel(root, full)
@@ -353,70 +515,144 @@ func pathInside(root, rel string) bool {
 	return r == "." || (!strings.HasPrefix(r, ".."+string(os.PathSeparator)) && r != "..")
 }
 
-type zipEntryReader struct {
-	rc io.ReadCloser
-	zr *zip.ReadCloser
-}
+// --- Covers (LRU + singleflight + optional disk JXL cache) ---
 
-func (z *zipEntryReader) Read(p []byte) (int, error) { return z.rc.Read(p) }
-
-func (z *zipEntryReader) Close() error {
-	z.rc.Close()
-	return z.zr.Close()
-}
-
-// Cover returns a book cover (for fb2), cached in memory.
 func (l *Library) Cover(bookID int64, folder, file, ext string) ([]byte, string, error) {
-	l.mu.Lock()
-	if c, ok := l.covers[bookID]; ok {
-		l.mu.Unlock()
+	if l == nil {
+		return nil, "", ErrNoFile
+	}
+	if c, ok := l.covers.Get(bookID); ok {
 		if c.data == nil {
-			return nil, "", ErrNoFile // negative cache
+			return nil, "", ErrNoFile
 		}
 		return c.data, c.mime, nil
 	}
-	l.mu.Unlock()
-
-	data, mime, err := l.extractCover(folder, file, ext)
-
-	l.mu.Lock()
-	if len(l.covers) >= coverCacheSize {
-		// simple eviction: drop the whole cache
-		l.covers = make(map[int64]coverEntry, coverCacheSize)
-	}
-	l.covers[bookID] = coverEntry{data: data, mime: mime}
-	l.mu.Unlock()
-
+	v, err, _ := l.sf.Do(strconv.FormatInt(bookID, 10), func() (any, error) {
+		if c, ok := l.covers.Get(bookID); ok {
+			return c, nil
+		}
+		if d := l.readDiskCover(bookID); len(d) > 0 {
+			entry := coverEntry{data: d, mime: "image/jpeg"}
+			l.covers.Add(bookID, entry)
+			return entry, nil
+		}
+		data, mime, wasJXL, err := l.extractCover(folder, file, ext)
+		if err != nil {
+			if errors.Is(err, ErrNoFile) {
+				l.covers.Add(bookID, coverEntry{})
+			}
+			return coverEntry{}, err
+		}
+		if wasJXL && mime == "image/jpeg" {
+			l.writeDiskCover(bookID, data)
+		}
+		entry := coverEntry{data: data, mime: mime}
+		l.covers.Add(bookID, entry)
+		return entry, nil
+	})
 	if err != nil {
 		return nil, "", err
 	}
-	return data, mime, nil
-}
-
-// ResetCovers drops cached covers after a catalog replacement reuses book IDs.
-func (l *Library) ResetCovers() {
-	l.mu.Lock()
-	l.covers = make(map[int64]coverEntry, coverCacheSize)
-	l.mu.Unlock()
-}
-
-// sidecarCover looks for a cover in covers/<archive>.zip|7z (Flibusta layout).
-func (l *Library) sidecarCover(folder, file string) ([]byte, string, bool) {
-	base := strings.TrimSuffix(filepath.Base(folder), filepath.Ext(folder))
-	if base == "" {
-		return nil, "", false
+	c := v.(coverEntry)
+	if c.data == nil {
+		return nil, "", ErrNoFile
 	}
-	for _, aext := range []string{".zip", ".7z"} {
-		ap := filepath.Join(l.root, "covers", base+aext)
-		if d, m, ok := coverArchiveEntry(ap, file); ok {
-			return d, m, true
+	return c.data, c.mime, nil
+}
+
+func (l *Library) readDiskCover(bookID int64) []byte {
+	l.mu.Lock()
+	dir := l.coverCacheDir
+	l.mu.Unlock()
+	if dir == "" {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(dir, strconv.FormatInt(bookID, 10)+".jpg"))
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func (l *Library) writeDiskCover(bookID int64, data []byte) {
+	l.mu.Lock()
+	dir := l.coverCacheDir
+	l.mu.Unlock()
+	if dir == "" {
+		return
+	}
+	dst := filepath.Join(dir, strconv.FormatInt(bookID, 10)+".jpg")
+	tmp := dst + ".tmp"
+	if os.WriteFile(tmp, data, 0o600) == nil {
+		_ = os.Rename(tmp, dst)
+	}
+}
+
+func (l *Library) ResetCovers() {
+	if l == nil {
+		return
+	}
+	if l.covers != nil {
+		l.covers.Purge()
+	}
+	if l.metaCache != nil {
+		l.metaCache.Purge()
+	}
+	if l.epubCache != nil {
+		l.epubCache.Purge()
+	}
+	l.mu.Lock()
+	dir := l.coverCacheDir
+	l.mu.Unlock()
+	if dir != "" {
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, e := range entries {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
 		}
 	}
-	return nil, "", false
 }
 
-// sniffImageMime detects an image MIME from its signature (covers/ stores
-// covers with no extension); defaults to JPEG (the Flibusta format).
+func (l *Library) sidecarCover(folder, file string) ([]byte, string, bool, error) {
+	base := strings.TrimSuffix(filepath.Base(folder), filepath.Ext(folder))
+	if base == "" || base == "." || base == ".." {
+		return nil, "", false, nil
+	}
+	rootFS, err := l.ensureRoot()
+	if err != nil {
+		return nil, "", false, err
+	}
+	stem := strings.ToLower(file)
+	for _, aext := range []string{".zip", ".7z"} {
+		arch, err := l.getArchive(rootFS, filepath.Join("covers", base+aext))
+		if err != nil {
+			continue
+		}
+		entry, ok := arch.byStem[stem]
+		if !ok {
+			arch.release()
+			continue
+		}
+		rc, err := entry.open()
+		if err != nil {
+			arch.release()
+			return nil, "", false, err
+		}
+		data, err := boundedReadAll(rc, maxBinaryBytes)
+		rc.Close()
+		arch.release()
+		if err != nil || len(data) == 0 {
+			return nil, "", false, err
+		}
+		mime := coverImageMime[strings.ToLower(filepath.Ext(entry.name))]
+		if mime == "" {
+			mime = sniffImageMime(data)
+		}
+		return data, mime, true, nil
+	}
+	return nil, "", false, nil
+}
+
 func sniffImageMime(d []byte) string {
 	switch {
 	case len(d) >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF:
@@ -427,7 +663,7 @@ func sniffImageMime(d []byte) string {
 		return "image/gif"
 	case len(d) >= 12 && string(d[:4]) == "RIFF" && string(d[8:12]) == "WEBP":
 		return "image/webp"
-	case isJXL(d):
+	case IsJXL(d):
 		return "image/jxl"
 	}
 	return "image/jpeg"
@@ -438,115 +674,87 @@ var coverImageMime = map[string]string{
 	".gif": "image/gif", ".webp": "image/webp", ".jxl": "image/jxl",
 }
 
-// coverArchiveEntry pulls a cover named <bookid>.<img> out of an archive.
-func coverArchiveEntry(archivePath, bookid string) ([]byte, string, bool) {
-	if _, err := os.Stat(archivePath); err != nil {
-		return nil, "", false
+func (l *Library) extractCover(folder, file, ext string) ([]byte, string, bool, error) {
+	if data, mime, ok, err := l.sidecarCover(folder, file); err != nil {
+		return nil, "", false, err
+	} else if ok {
+		wasJXL := IsJXL(data) || strings.EqualFold(mime, "image/jxl")
+		d, m, err := normalizeCover(data, mime)
+		return d, m, wasJXL, err
 	}
-	match := func(name string, open func() (io.ReadCloser, error)) ([]byte, string, bool) {
-		// Covers in the covers archive are named by book id, often WITHOUT
-		// an extension (e.g. "294098"), so we detect the type by content.
-		if !strings.EqualFold(strings.TrimSuffix(filepath.Base(name), filepath.Ext(name)), bookid) {
-			return nil, "", false
-		}
-		rc, err := open()
-		if err != nil {
-			return nil, "", false
-		}
-		defer rc.Close()
-		data, err := io.ReadAll(rc)
-		if err != nil || len(data) == 0 {
-			return nil, "", false
-		}
-		mime := coverImageMime[strings.ToLower(filepath.Ext(name))]
-		if mime == "" {
-			mime = sniffImageMime(data)
-		}
-		return data, mime, true
-	}
-	if strings.EqualFold(filepath.Ext(archivePath), ".7z") {
-		zr, err := sevenzip.OpenReader(archivePath)
-		if err != nil {
-			return nil, "", false
-		}
-		defer zr.Close()
-		for _, e := range zr.File {
-			if d, m, ok := match(e.Name, e.Open); ok {
-				return d, m, true
-			}
-		}
-		return nil, "", false
-	}
-	zr, err := zip.OpenReader(archivePath)
-	if err != nil {
-		return nil, "", false
-	}
-	defer zr.Close()
-	for _, e := range zr.File {
-		if d, m, ok := match(e.Name, e.Open); ok {
-			return d, m, true
-		}
-	}
-	return nil, "", false
-}
-
-func (l *Library) extractCover(folder, file, ext string) ([]byte, string, error) {
-	// Flibusta sidecar: covers/<archive-name>.zip|7z → <book id>.jpg.
-	// Cheaper than unpacking the book for its embedded cover, and it
-	// covers books that have no embedded cover at all.
-	if data, mime, ok := l.sidecarCover(folder, file); ok {
-		data, mime = normalizeCover(data, mime)
-		return data, mime, nil
-	}
-	switch {
-	case strings.EqualFold(ext, "fb2"):
+	switch strings.ToLower(ext) {
+	case "fb2":
 		rc, _, err := l.Open(folder, file, ext)
 		if err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 		defer rc.Close()
-		meta, err := ParseFB2(rc, true)
-		if err != nil || len(meta.Cover) == 0 {
-			return nil, "", ErrNoFile
-		}
-		data, mime := normalizeCover(meta.Cover, meta.CoverMime)
-		return data, mime, nil
-
-	case strings.EqualFold(ext, "epub"):
-		rc, _, err := l.Open(folder, file, ext)
+		meta, err := ParseFB2(io.LimitReader(rc, maxBookBytes), true)
 		if err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
-		defer rc.Close()
-		// zip needs random access; an EPUB fits in memory comfortably
-		raw, err := io.ReadAll(rc)
+		if len(meta.Cover) == 0 {
+			return nil, "", false, ErrNoFile
+		}
+		wasJXL := IsJXL(meta.Cover) || strings.EqualFold(meta.CoverMime, "image/jxl")
+		d, m, err := normalizeCover(meta.Cover, meta.CoverMime)
+		return d, m, wasJXL, err
+	case "epub":
+		raw, err := l.readEPUBBytes(folder, file, ext)
 		if err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 		data, mime, err := EPUBCover(bytes.NewReader(raw), int64(len(raw)))
 		if err != nil {
-			return nil, "", ErrNoFile
+			return nil, "", false, err
 		}
-		data, mime = normalizeCover(data, mime)
-		return data, mime, nil
+		wasJXL := IsJXL(data) || strings.EqualFold(mime, "image/jxl")
+		d, m, err := normalizeCover(data, mime)
+		return d, m, wasJXL, err
 	}
-	return nil, "", ErrNoFile
+	return nil, "", false, ErrNoFile
 }
 
-// Text converts a book (fb2, txt or epub) into HTML chapters for reading online.
-func (l *Library) Text(folder, file, ext string, imgURL func(string) string) (*FB2Text, error) {
+// readEPUBBytes caches decompressed EPUB bytes in a small LRU so reading
+// chapters and 40+ illustrations only unpacks the EPUB archive once.
+func (l *Library) readEPUBBytes(folder, file, ext string) ([]byte, error) {
+	key := folder + "\x00" + file
+	if raw, ok := l.epubCache.Get(key); ok {
+		return raw, nil
+	}
 	rc, _, err := l.Open(folder, file, ext)
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
+	raw, err := boundedReadAll(rc, maxBookBytes)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw))); err == nil {
+		l.epubCache.Add(key, raw)
+	}
+	return raw, nil
+}
+
+func (l *Library) Text(folder, file, ext string, imgURL func(string) string) (*FB2Text, error) {
 	switch strings.ToLower(ext) {
 	case "fb2":
+		rc, _, err := l.Open(folder, file, ext)
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
 		return ParseFB2Text(rc, imgURL)
 	case "txt":
+		rc, _, err := l.Open(folder, file, ext)
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
 		return ParseTXT(rc)
 	case "epub":
-		raw, err := io.ReadAll(rc)
+		raw, err := l.readEPUBBytes(folder, file, ext)
 		if err != nil {
 			return nil, err
 		}
@@ -555,40 +763,111 @@ func (l *Library) Text(folder, file, ext string, imgURL func(string) string) (*F
 	return nil, ErrNoFile
 }
 
-// Binary pulls an embedded file (illustration) out of an FB2 by id.
 func (l *Library) Binary(folder, file, ext, id string) ([]byte, string, error) {
-	switch {
-	case strings.EqualFold(ext, "fb2"):
+	switch strings.ToLower(ext) {
+	case "fb2":
 		rc, _, err := l.Open(folder, file, ext)
 		if err != nil {
 			return nil, "", err
 		}
 		defer rc.Close()
-		return ExtractBinary(rc, id)
-	case strings.EqualFold(ext, "epub"):
-		rc, _, err := l.Open(folder, file, ext)
+		data, mime, err := ExtractBinary(io.LimitReader(rc, maxBookBytes), id)
 		if err != nil {
 			return nil, "", err
 		}
-		defer rc.Close()
-		raw, err := io.ReadAll(rc)
+		return normalizeCover(data, mime)
+	case "epub":
+		raw, err := l.readEPUBBytes(folder, file, ext)
 		if err != nil {
 			return nil, "", err
 		}
-		return EPUBBinary(bytes.NewReader(raw), int64(len(raw)), id)
+		data, mime, err := EPUBBinary(bytes.NewReader(raw), int64(len(raw)), id)
+		if err != nil {
+			return nil, "", err
+		}
+		return normalizeCover(data, mime)
 	}
 	return nil, "", ErrNoFile
 }
 
-// Meta extracts FB2 metadata (annotation, publish info) without the cover.
 func (l *Library) Meta(folder, file, ext string) (*FB2Meta, error) {
-	if !strings.EqualFold(ext, "fb2") {
+	if l == nil {
 		return nil, ErrNoFile
 	}
-	rc, _, err := l.Open(folder, file, ext)
+	lowExt := strings.ToLower(ext)
+	if lowExt != "fb2" && lowExt != "epub" {
+		return nil, ErrNoFile
+	}
+	key := folder + "\x00" + file + "\x00" + lowExt
+	if l.metaCache != nil {
+		if m, ok := l.metaCache.Get(key); ok {
+			if m == nil {
+				return nil, ErrNoFile
+			}
+			return m, nil
+		}
+	}
+	v, err, _ := l.metaSF.Do(key, func() (any, error) {
+		if l.metaCache != nil {
+			if m, ok := l.metaCache.Get(key); ok {
+				if m == nil {
+					return nil, ErrNoFile
+				}
+				return m, nil
+			}
+		}
+		var m *FB2Meta
+		var err error
+		switch lowExt {
+		case "fb2":
+			rc, _, oerr := l.Open(folder, file, ext)
+			if oerr != nil {
+				err = oerr
+			} else {
+				m, err = ParseFB2(rc, false)
+				rc.Close()
+			}
+		case "epub":
+			raw, oerr := l.readEPUBBytes(folder, file, ext)
+			if oerr != nil {
+				err = oerr
+			} else if em, perr := ParseEPUBMeta(bytes.NewReader(raw), int64(len(raw))); perr != nil {
+				err = perr
+			} else {
+				m = &FB2Meta{
+					Title:     em.Title,
+					Lang:      em.Language,
+					Publisher: em.Publisher,
+				}
+				if len(em.Date) >= 4 {
+					m.Year = em.Date[:4]
+				}
+				if em.Description != "" {
+					var sb strings.Builder
+					for _, p := range strings.Split(em.Description, "\n") {
+						if p = strings.TrimSpace(p); p != "" {
+							sb.WriteString("<p>")
+							sb.WriteString(html.EscapeString(p))
+							sb.WriteString("</p>")
+						}
+					}
+					m.AnnotationHTML = sb.String()
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, ErrNoFile) && l.metaCache != nil {
+				l.metaCache.Add(key, nil)
+			}
+			return nil, err
+		}
+		if l.metaCache != nil {
+			l.metaCache.Add(key, m)
+		}
+		return m, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rc.Close()
-	return ParseFB2(rc, false)
+	return v.(*FB2Meta), nil
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,21 +11,50 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/vestigiumincaligne/polka/internal/auth"
+	"github.com/vestigiumincaligne/polka/internal/config"
 )
 
 const sessionCookie = "polka_session"
 
-func (s *Server) authRequired() bool { return s.cfg.Auth == "required" || s.cfg.Auth == "" }
+type userCtxKey struct{}
 
-// currentUser returns the user from the session cookie or from
-// HTTP Basic (OPDS readers and other non-browser clients).
-// In desktop mode all local requests act on behalf of the owner.
+// authRequired is fail-closed: any mode other than explicit public/demo/desktop
+// requires authentication.
+func (s *Server) authRequired() bool {
+	return s.cfg.Auth != config.AuthPublic && s.cfg.Auth != config.AuthDemo && s.cfg.Auth != config.AuthDesktop
+}
+
+// authenticate resolves the user once per request and stores it in r.Context().
+func (s *Server) authenticate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := s.resolveUser(w, r)
+		if u != nil {
+			r = r.WithContext(context.WithValue(r.Context(), userCtxKey{}, u))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) currentUser(r *http.Request) *auth.User {
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		if u, err := s.users.GetByToken(r.Context(), c.Value); err == nil {
+	if u, ok := r.Context().Value(userCtxKey{}).(*auth.User); ok && u != nil {
+		return u
+	}
+	return s.resolveUser(nil, r)
+}
+
+func (s *Server) resolveUser(w http.ResponseWriter, r *http.Request) *auth.User {
+	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
+		if u, renewed, err := s.users.GetByTokenWithRenewal(r.Context(), c.Value); err == nil {
+			if renewed && w != nil {
+				s.setSessionCookie(w, r, c.Value, int((7 * 24 * time.Hour).Seconds()))
+			}
 			return u
 		}
+	}
+	if u := s.proxyAuthUser(r); u != nil {
+		return u
 	}
 	if login, password, ok := r.BasicAuth(); ok {
 		if u := s.basicUser(r, login, password); u != nil {
@@ -37,63 +67,78 @@ func (s *Server) currentUser(r *http.Request) *auth.User {
 	return nil
 }
 
-// basicCache avoids recomputing argon2 on every reader request:
-// OPDS clients send the Basic header with every cover and file.
+// basicCache avoids recomputing Argon2id on every OPDS/sync request, using an
+// expirable LRU with a per-user credential epoch so password resets or
+// app-password revocations invalidate cached Basic credentials immediately.
 type basicCache struct {
 	mu      sync.Mutex
-	entries map[string]basicEntry
+	entries *expirable.LRU[string, basicEntry]
+	epochs  map[int64]uint64
 }
 
 type basicEntry struct {
-	user    *auth.User
-	expires time.Time
+	userID int64
+	epoch  uint64
 }
 
 const basicCacheTTL = 10 * time.Minute
 
+func newBasicCache() *basicCache {
+	return &basicCache{
+		entries: expirable.NewLRU[string, basicEntry](256, nil, basicCacheTTL),
+		epochs:  map[int64]uint64{},
+	}
+}
+
+func (c *basicCache) invalidateUser(userID int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.epochs[userID]++
+	c.mu.Unlock()
+}
+
+func (c *basicCache) epoch(userID int64) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.epochs[userID]
+}
+
 func (s *Server) basicUser(r *http.Request, login, password string) *auth.User {
+	ip := s.clientIP(r)
+	if s.loginLimiter.blocked(ip) {
+		return nil
+	}
 	sum := sha256.Sum256([]byte(login + "\x00" + password))
 	key := hex.EncodeToString(sum[:])
 
-	s.basic.mu.Lock()
-	if e, ok := s.basic.entries[key]; ok && time.Now().Before(e.expires) {
-		s.basic.mu.Unlock()
-		// Re-read the disabled flag so a revoked account loses access
-		// immediately instead of lingering until the cache expires.
-		if fresh, err := s.users.GetByID(r.Context(), e.user.ID); err == nil && !fresh.Disabled {
-			return fresh
+	if s.basic != nil {
+		if e, ok := s.basic.entries.Get(key); ok {
+			if e.epoch == s.basic.epoch(e.userID) {
+				if fresh, err := s.users.GetByID(r.Context(), e.userID); err == nil && !fresh.Disabled {
+					return fresh
+				}
+			}
+			s.basic.entries.Remove(key)
 		}
-		return nil
 	}
-	s.basic.mu.Unlock()
 
-	u, err := s.users.Verify(r.Context(), login, password)
+	u, err := s.users.VerifyBasic(r.Context(), login, password)
 	if err != nil {
+		s.loginLimiter.allow(ip) // count failed Basic attempts against loginLimiter
 		return nil
 	}
 
-	s.basic.mu.Lock()
-	if s.basic.entries == nil {
-		s.basic.entries = make(map[string]basicEntry, 16)
+	if s.basic != nil {
+		s.basic.entries.Add(key, basicEntry{userID: u.ID, epoch: s.basic.epoch(u.ID)})
 	}
-	if len(s.basic.entries) > 256 {
-		s.basic.entries = make(map[string]basicEntry, 16)
-	}
-	s.basic.entries[key] = basicEntry{user: u, expires: time.Now().Add(basicCacheTTL)}
-	s.basic.mu.Unlock()
 	return u
 }
 
-// protected requires authentication when the server is not in public mode.
 func (s *Server) protected(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.authRequired() && s.currentUser(r) == nil {
-			// OPDS clients (MoonReader etc.) use HTTP Basic and have no
-			// session cookie. Without a WWW-Authenticate header they don't
-			// realize Basic is expected and loop on the password prompt
-			// when downloading (and fail to load covers). A browser reaches
-			// this with a cookie, so we don't challenge it — otherwise it
-			// would pop up a native Basic dialog.
 			if _, err := r.Cookie(sessionCookie); err != nil {
 				w.Header().Set("WWW-Authenticate", `Basic realm="Polka", charset="UTF-8"`)
 			}
@@ -104,7 +149,6 @@ func (s *Server) protected(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// adminOnly requires an active administrator session regardless of mode.
 func (s *Server) adminOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		u := s.currentUser(r)
@@ -138,7 +182,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token 
 		Path:     "/",
 		MaxAge:   maxAge,
 		HttpOnly: true,
-		Secure:   requestIsSecure(r),
+		Secure:   s.requestIsSecure(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -146,6 +190,10 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token 
 // --- /auth/* ---
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.OIDC.DisableLocalLogin {
+		http.Error(w, "local password login is disabled", http.StatusForbidden)
+		return
+	}
 	var req struct {
 		Login    string `json:"login"`
 		Password string `json:"password"`
@@ -154,13 +202,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
-	if !s.loginLimiter.allow(clientIP(r)) {
+	ip := s.clientIP(r)
+	if s.loginLimiter.blocked(ip) {
 		http.Error(w, "too many login attempts, try again later", http.StatusTooManyRequests)
 		return
 	}
 	token, u, err := s.users.Login(r.Context(), req.Login, req.Password)
 	if errors.Is(err, auth.ErrInvalidCredentials) {
-		time.Sleep(300 * time.Millisecond) // slow single attempts on top of the limiter
+		s.loginLimiter.allow(ip) // count only failed logins
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
 		http.Error(w, "invalid login or password", http.StatusUnauthorized)
 		return
 	}
@@ -174,19 +228,40 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
-		s.users.Logout(r.Context(), c.Value)
+		_ = s.users.Logout(r.Context(), c.Value)
 	}
 	s.setSessionCookie(w, r, "", -1)
-	writeJSON(w, map[string]any{"ok": true})
+	logoutURL := ""
+	if s.cfg.ProxyAuth.Enabled && s.cfg.ProxyAuth.LogoutURL != "" {
+		logoutURL = s.cfg.ProxyAuth.LogoutURL
+	} else if s.cfg.OIDC.Enabled() {
+		logoutURL = s.oidcEndSessionURL()
+	}
+	writeJSON(w, map[string]any{"ok": true, "logoutUrl": logoutURL})
 }
 
-// handleMe tells the frontend who is logged in and whether login is required at all.
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	displayName := s.cfg.OIDC.DisplayName
+	if displayName == "" {
+		displayName = "SSO"
+	}
 	resp := map[string]any{
 		"user":         nil,
 		"authRequired": s.authRequired(),
 		"desktop":      s.desktop != nil,
 		"version":      s.cfg.Version,
+		"authProviders": map[string]any{
+			"localLogin": !s.cfg.OIDC.DisableLocalLogin,
+			"oidc": map[string]any{
+				"enabled":  s.cfg.OIDC.Enabled() && s.desktop == nil && !s.demoMode(),
+				"name":     displayName,
+				"loginUrl": "/auth/oidc/login",
+			},
+			"proxyAuth": map[string]any{
+				"enabled":   s.cfg.ProxyAuth.Enabled && s.desktop == nil && !s.demoMode(),
+				"logoutUrl": s.cfg.ProxyAuth.LogoutURL,
+			},
+		},
 	}
 	if u := s.currentUser(r); u != nil {
 		resp["user"] = userJSON(u)
@@ -263,6 +338,9 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		s.authAdminError(w, err)
 		return
 	}
+	if (req.Password != nil && *req.Password != "") || (req.Disabled != nil && *req.Disabled) {
+		s.basic.invalidateUser(id)
+	}
 	u, err := s.users.GetByID(r.Context(), id)
 	if err != nil {
 		s.apiError(w, err)
@@ -281,10 +359,10 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 		s.authAdminError(w, err)
 		return
 	}
+	s.basic.invalidateUser(id)
 	writeJSON(w, map[string]any{"ok": true})
 }
 
-// authAdminError maps user-management errors to meaningful responses.
 func (s *Server) authAdminError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, auth.ErrNotFound):
@@ -293,6 +371,8 @@ func (s *Server) authAdminError(w http.ResponseWriter, err error) {
 		http.Error(w, "login already exists", http.StatusConflict)
 	case errors.Is(err, auth.ErrLastAdmin):
 		http.Error(w, "cannot remove the last administrator", http.StatusConflict)
+	case errors.Is(err, auth.ErrPasswordTooShort):
+		http.Error(w, err.Error(), http.StatusBadRequest)
 	default:
 		s.apiError(w, err)
 	}

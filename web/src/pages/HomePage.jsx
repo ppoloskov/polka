@@ -1,9 +1,8 @@
 import { t } from "../i18n";
-import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import Shelf from "../components/Shelf";
 import { fetchHomeShelves } from "../api/fetchBooks";
-import "./HomePage.css";
 
 const SHELF_TITLES = () => ({
   reading: { title: t("shelf.reading"), subtitle: t("shelf.reading.sub") },
@@ -18,29 +17,15 @@ const SHELF_TITLES = () => ({
 
 const HomePage = ({ config }) => {
   const navigate = useNavigate();
-  const [shelves, setShelves] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    fetchHomeShelves()
-      .then((res) => {
-        if (cancelled) return;
-        setShelves(res?.shelves ?? []);
-        setError(null);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setError(err);
-        setShelves([]);
-      })
-      .finally(() => !cancelled && setLoading(false));
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const shelvesQuery = useQuery({
+    queryKey: ["homeShelves"],
+    queryFn: ({ signal }) => fetchHomeShelves({ signal }),
+  });
+
+  const shelves = shelvesQuery.data?.shelves ?? [];
+  const loading = shelvesQuery.isPending;
+  const error = shelvesQuery.isError ? shelvesQuery.error : null;
 
   return (
     <div className="container homepage">
@@ -53,7 +38,7 @@ const HomePage = ({ config }) => {
               : t("home.title")}
           </h1>
           <p className="hero__lead">
-{t("home.lead")}
+            {t("home.lead")}
           </p>
           <div className="hero__actions">
             <button
@@ -92,13 +77,13 @@ const HomePage = ({ config }) => {
 
       {error && !loading && (
         <div className="homepage__error">
-{t("home.loadError")}
+          {t("home.loadError")}
         </div>
       )}
 
       {!loading && !error && shelves.length === 0 && (
         <div className="homepage__error">
-{t("home.empty")}
+          {t("home.empty")}
         </div>
       )}
 

@@ -31,6 +31,8 @@ mobile reading app.
 - **Browse books your way.** Book lists can switch between cover grids and
   compact lists. Author pages link from book cards and can group by series,
   filter by language, and download the filtered books as one ZIP.
+  Fork contribution readiness and known limitations are tracked in the
+  [upstream PR review](docs/upstream-pr-review.md).
 - **Reading lists & ratings.** Build custom lists, mark books you want to read,
   rate books 1–5 — average ratings are visible to everyone on your server.
   External ratings (LiveLib, Google Books, Open Library) can be enabled per
@@ -126,6 +128,13 @@ make build        # builds web UI + bin/polka + bin/polka-desktop
 
 ## Importing a large catalog
 
+Persistent INPX/folder libraries have been implemented as an unmerged
+[validated PR series ending at #12](https://github.com/ppoloskov/polka/pull/12).
+Implementation and current compatibility documents are in the isolated managed
+checkout at `/Users/paul/.codex/worktrees/multiple-libraries/polka`.
+This checkout preserves its unrelated work and earlier replacement experiment;
+see [handover.md](handover.md) for delivery order and validation boundaries.
+
 Polka understands `.inpx` index files (MyHomeLib / Flibusta format) — both
 from the command line and from the web UI (*Manage → Import*):
 
@@ -201,7 +210,35 @@ Everything has a sensible default. The most useful flags of `polka serve`:
 | `--addr` | `:12791` | listen address |
 | `--data-dir` | `~/.polka` | database, settings, covers cache |
 | `--library-dir` | — | folder with books (or inpx archives) |
-| `--auth` | `users` | `users` (accounts) or `none` (open access) |
+| `--auth` | `required` | `required` (accounts), `public` (open access), or `demo` (ephemeral guests) |
+| `--trusted-proxies` | — | comma-separated reverse-proxy CIDRs/IPs trusted for `X-Forwarded-*` and forward-auth (`POLKA_TRUSTED_PROXIES`) |
+
+### OIDC & Reverse-Proxy SSO (Dex, Authelia, Authentik, Keycloak)
+
+Polka supports standard **OpenID Connect (Authorization Code + PKCE)** via environment variables or flags:
+
+```sh
+POLKA_OIDC_ISSUER=https://auth.example.com
+POLKA_OIDC_CLIENT_ID=polka
+POLKA_OIDC_CLIENT_SECRET=your-secret
+POLKA_OIDC_PUBLIC_URL=https://polka.example.com
+POLKA_OIDC_DISPLAY_NAME=Authelia
+POLKA_OIDC_ADMIN_GROUPS=polka-admins
+# Optional: hide/disable browser password login (OPDS app passwords & kosync stay active)
+POLKA_OIDC_DISABLE_LOCAL_LOGIN=true
+```
+
+Callback URL to register in Dex / Authelia / Authentik: `<POLKA_OIDC_PUBLIC_URL>/auth/oidc/callback`.
+
+For **reverse-proxy forward-auth** (e.g. Authelia `Remote-User` / `Remote-Groups`), you must also configure `POLKA_TRUSTED_PROXIES`:
+
+```sh
+POLKA_TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12
+POLKA_PROXY_AUTH=true
+POLKA_PROXY_AUTH_ADMIN_GROUPS=polka-admins
+```
+
+OIDC and forward-auth users can create revocable **OPDS App Passwords** in the top-bar *E-reader* dialog to authenticate OPDS clients (Moon+ Reader, KOReader, FBReader) over HTTP Basic Auth.
 
 External rating/recommendation sources are configured in the web UI
 (*Manage → External ratings / Similar books*) and are **off by default**
@@ -229,3 +266,9 @@ Bug reports and feature ideas are welcome in [Issues](../../issues).
 ## License
 
 [MIT](LICENSE)
+
+## Image troubleshooting
+
+For reader and OPDS image issues, see the 2026-10-27 review in
+`handover.md`. The AU deployment still pins an image older than the JPEG XL
+download and alpha-compositing fixes in the isolated feature checkout.

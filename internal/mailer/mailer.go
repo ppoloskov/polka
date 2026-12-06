@@ -7,9 +7,17 @@ import (
 	"encoding/base64"
 	"fmt"
 	"mime"
+	"net"
+	"net/mail"
 	"net/smtp"
+	"strconv"
 	"strings"
 	"time"
+)
+
+const (
+	dialTimeout = 10 * time.Second
+	connTimeout = 30 * time.Second
 )
 
 // Config describes the sending SMTP account.
@@ -29,9 +37,20 @@ func (c Config) from() string {
 	return c.User
 }
 
-// Valid reports whether the config has the minimum to attempt sending.
 func (c Config) Valid() bool {
-	return c.Host != "" && c.Port != 0 && c.from() != ""
+	return c.Host != "" && c.Port > 0 && c.Port <= 65535 && c.from() != ""
+}
+
+func parseBareAddress(addr string) (string, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || strings.ContainsAny(addr, "\r\n") {
+		return "", fmt.Errorf("invalid email address")
+	}
+	parsed, err := mail.ParseAddress(addr)
+	if err != nil || parsed.Address == "" || strings.ContainsAny(parsed.Address, "\r\n") {
+		return "", fmt.Errorf("invalid email address")
+	}
+	return parsed.Address, nil
 }
 
 // Send delivers a message with one attachment to addr.
@@ -39,12 +58,18 @@ func (c Config) Send(to, subject, body, attachName string, attach []byte) error 
 	if !c.Valid() {
 		return fmt.Errorf("smtp is not configured")
 	}
-	msg := c.build(to, subject, body, attachName, attach)
-	return c.deliver(to, msg)
+	fromAddr, err := parseBareAddress(c.from())
+	if err != nil {
+		return fmt.Errorf("invalid from address: %w", err)
+	}
+	toAddr, err := parseBareAddress(to)
+	if err != nil {
+		return fmt.Errorf("invalid recipient address: %w", err)
+	}
+	msg := c.build(fromAddr, toAddr, subject, body, attachName, attach)
+	return c.deliver(fromAddr, toAddr, msg)
 }
 
-// Verify opens an authenticated SMTP session without sending — used by
-// the "test connection" button in the admin panel.
 func (c Config) Verify() error {
 	if !c.Valid() {
 		return fmt.Errorf("smtp is not configured")
@@ -60,7 +85,7 @@ func (c Config) Verify() error {
 	return client.Quit()
 }
 
-func (c Config) deliver(to string, msg []byte) error {
+func (c Config) deliver(from, to string, msg []byte) error {
 	client, err := c.dial()
 	if err != nil {
 		return err
@@ -69,7 +94,7 @@ func (c Config) deliver(to string, msg []byte) error {
 	if err := c.auth(client); err != nil {
 		return err
 	}
-	if err := client.Mail(c.from()); err != nil {
+	if err := client.Mail(from); err != nil {
 		return fmt.Errorf("MAIL FROM: %w", err)
 	}
 	if err := client.Rcpt(to); err != nil {
@@ -90,20 +115,29 @@ func (c Config) deliver(to string, msg []byte) error {
 }
 
 func (c Config) dial() (*smtp.Client, error) {
-	addr := fmt.Sprintf("%s:%d", c.Host, c.Port)
+	addr := net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
+	dialer := &net.Dialer{Timeout: dialTimeout}
+	var conn net.Conn
+	var err error
 	if c.Security == "tls" {
-		conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: c.Host})
+		conn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: c.Host, MinVersion: tls.VersionTLS12})
 		if err != nil {
 			return nil, fmt.Errorf("tls dial: %w", err)
 		}
-		return smtp.NewClient(conn, c.Host)
+	} else {
+		conn, err = dialer.Dial("tcp", addr)
+		if err != nil {
+			return nil, fmt.Errorf("dial: %w", err)
+		}
 	}
-	client, err := smtp.Dial(addr)
+	_ = conn.SetDeadline(time.Now().Add(connTimeout))
+	client, err := smtp.NewClient(conn, c.Host)
 	if err != nil {
-		return nil, fmt.Errorf("dial: %w", err)
+		conn.Close()
+		return nil, err
 	}
 	if c.Security == "starttls" {
-		if err := client.StartTLS(&tls.Config{ServerName: c.Host}); err != nil {
+		if err := client.StartTLS(&tls.Config{ServerName: c.Host, MinVersion: tls.VersionTLS12}); err != nil {
 			client.Close()
 			return nil, fmt.Errorf("starttls: %w", err)
 		}
@@ -121,13 +155,13 @@ func (c Config) auth(client *smtp.Client) error {
 	return nil
 }
 
-func (c Config) build(to, subject, body, attachName string, attach []byte) []byte {
+func (c Config) build(from, to, subject, body, attachName string, attach []byte) []byte {
 	boundary := "polka-" + fmt.Sprint(time.Now().UnixNano())
+	cleanName := strings.NewReplacer("\r", "", "\n", "", `"`, "_").Replace(attachName)
 	var b strings.Builder
-	enc := mime.QEncoding.Encode
-	fmt.Fprintf(&b, "From: %s\r\n", c.from())
+	fmt.Fprintf(&b, "From: %s\r\n", from)
 	fmt.Fprintf(&b, "To: %s\r\n", to)
-	fmt.Fprintf(&b, "Subject: %s\r\n", enc("utf-8", subject))
+	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", subject))
 	b.WriteString("MIME-Version: 1.0\r\n")
 	fmt.Fprintf(&b, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", boundary)
 
@@ -136,16 +170,12 @@ func (c Config) build(to, subject, body, attachName string, attach []byte) []byt
 	b.WriteString(body + "\r\n\r\n")
 
 	fmt.Fprintf(&b, "--%s\r\n", boundary)
-	fmt.Fprintf(&b, "Content-Type: application/octet-stream; name=%q\r\n", attachName)
+	fmt.Fprintf(&b, "Content-Type: application/octet-stream; name=%q\r\n", cleanName)
 	b.WriteString("Content-Transfer-Encoding: base64\r\n")
-	fmt.Fprintf(&b, "Content-Disposition: attachment; filename=%q\r\n\r\n", attachName)
+	fmt.Fprintf(&b, "Content-Disposition: attachment; filename=%q\r\n\r\n", cleanName)
 	enc64 := base64.StdEncoding.EncodeToString(attach)
 	for i := 0; i < len(enc64); i += 76 {
-		end := i + 76
-		if end > len(enc64) {
-			end = len(enc64)
-		}
-		b.WriteString(enc64[i:end] + "\r\n")
+		b.WriteString(enc64[i:min(i+76, len(enc64))] + "\r\n")
 	}
 	fmt.Fprintf(&b, "\r\n--%s--\r\n", boundary)
 	return []byte(b.String())

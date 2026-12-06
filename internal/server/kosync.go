@@ -3,16 +3,32 @@ package server
 import (
 	"context"
 	"crypto/md5"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"regexp"
+	"strings"
 
 	"github.com/vestigiumincaligne/polka/internal/auth"
+	"github.com/vestigiumincaligne/polka/internal/library"
 )
+
+func storeFB2Position(document, locator string) string {
+	return "fb2:v1:" + document + ":" + locator
+}
+
+func readFB2Position(stored string) (document, locator string) {
+	if !strings.HasPrefix(stored, "fb2:") {
+		return "", stored
+	}
+	parts := strings.SplitN(stored, ":", 4)
+	if len(parts) != 4 || parts[1] != "v1" {
+		return "", ""
+	}
+	return parts[2], parts[3]
+}
 
 // KOReader progress sync (the kosync protocol, as implemented by
 // koreader-sync-server and the kosync.koplugin client). A KOReader device
@@ -61,17 +77,15 @@ func kosyncUnauthorized(w http.ResponseWriter) {
 func (s *Server) kosyncUser(r *http.Request) *auth.User {
 	login := r.Header.Get("x-auth-user")
 	key := r.Header.Get("x-auth-key")
-	if login == "" || key == "" || s.loginLimiter.blocked(clientIP(r)) {
+	ip := s.clientIP(r)
+	if login == "" || key == "" || s.loginLimiter.blocked(ip) {
 		return nil
 	}
 	u, err := s.users.GetByLogin(r.Context(), login)
-	if err == nil {
-		stored := s.users.KosyncKey(r.Context(), u.ID)
-		if stored != "" && subtle.ConstantTimeCompare([]byte(stored), []byte(key)) == 1 {
-			return u
-		}
+	if err == nil && s.users.VerifyKosyncKey(r.Context(), u.ID, key) {
+		return u
 	}
-	s.loginLimiter.allow(clientIP(r)) // record the failure
+	s.loginLimiter.allow(ip)
 	return nil
 }
 
@@ -148,9 +162,10 @@ func (s *Server) handleKosyncUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ko := &auth.KosyncProgress{Document: req.Document, Progress: progress, Percentage: *req.Percentage, Device: req.Device, DeviceID: req.DeviceID}
-	// Preserve the original device position, while resolving a separate web
-	// locator. Never apply a location to a different FB2 variant's digest.
-	if bookID, err := s.st.BookIDByDigest(r.Context(), req.Document); err == nil && s.lib != nil {
+	bookID, bookErr := s.st.BookIDByDigest(r.Context(), req.Document)
+	// Only parse bookText when the incoming progress is a valid FB2 xpointer.
+	_, _, isFB2Loc := library.CanonicalFB2Locator(progress)
+	if bookErr == nil && s.lib != nil && isFB2Loc {
 		if text, err := s.bookText(r, bookID); err == nil && text.Digest == req.Document {
 			if locator, chapter, position, _, ok := text.ResolveFB2Locator(progress); ok {
 				_, err = s.users.SaveBridgedProgress(r.Context(), u.ID, bookID, auth.Progress{Chapter: chapter, Position: position, Overall: *req.Percentage, Locator: storeFB2Position(req.Document, locator)}, nil, ko)
@@ -173,9 +188,7 @@ func (s *Server) handleKosyncUpdate(w http.ResponseWriter, r *http.Request) {
 		s.apiError(w, err)
 		return
 	}
-	// The bridge to Polka's own shelves: when the digest is known (the file
-	// was downloaded through Polka), the overall progress follows the device.
-	if bookID, err := s.st.BookIDByDigest(r.Context(), req.Document); err == nil {
+	if bookErr == nil {
 		if p := *req.Percentage; p >= 0 && p <= 1 {
 			if err := s.users.SaveOverall(r.Context(), u.ID, bookID, p); err != nil {
 				s.log.Warn("kosync bridge", "error", err)

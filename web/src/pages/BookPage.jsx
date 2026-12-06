@@ -9,10 +9,10 @@ import Shelf from "../components/Shelf";
 import { deleteBook } from "../api/manage";
 import { fetchProgress } from "../api/reader";
 import { rateBook } from "../api/ratings";
-import { toggleWishlist } from "../api/lists";
+import { fetchLists, toggleWishlist } from "../api/lists";
+import { fetchOfflineBooks, makeOffline, removeOffline } from "../api/sync";
 import { fetchReaderEmail, setReaderEmail, sendBook } from "../api/send";
 import ListsMenu from "../components/ListsMenu";
-import "./BookPage.css";
 
 const formatBytes = (bytes) => {
   if (!bytes) return null;
@@ -147,22 +147,22 @@ const BookPage = ({ user, sync }) => {
     fetchProgress(bookId)
       .then((p) => !cancelled && p?.stored && setReadProgress(Number(p.progress ?? 0)))
       .catch(() => {});
-    fetchReaderEmail()
-      .then((res) => {
-        if (cancelled) return;
-        setSmtpReady(Boolean(res?.smtpReady));
-        setReaderEmailState(res?.email ?? "");
-      })
-      .catch(() => {});
-    import("../api/lists").then(({ fetchLists }) =>
+    if (user) {
+      fetchReaderEmail()
+        .then((res) => {
+          if (cancelled) return;
+          setSmtpReady(Boolean(res?.smtpReady));
+          setReaderEmailState(res?.email ?? "");
+        })
+        .catch(() => {});
       fetchLists()
         .then((res) => {
           if (cancelled) return;
           const wl = (res.lists ?? []).find((l) => l.builtin === "wishlist");
           setWishlistId(wl?.id ?? null);
         })
-        .catch(() => {})
-    );
+        .catch(() => {});
+    }
     return () => {
       cancelled = true;
     };
@@ -276,8 +276,9 @@ const BookPage = ({ user, sync }) => {
   const primary = enrichment?.primary ?? null;
   const externalRating = primary?.rating;
   const externalRatingsCount = primary?.ratingsCount;
-  const externalCoverUrl = primary?.coverUrl ?? enrichment?.coverUrl;
-  const externalInfoUrl = primary?.infoUrl;
+  const safeHttpUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u) ? u : null);
+  const externalCoverUrl = safeHttpUrl(primary?.coverUrl ?? enrichment?.coverUrl);
+  const externalInfoUrl = safeHttpUrl(primary?.infoUrl);
   const externalSource = primary ? (SOURCE_LABELS[primary.source] ?? primary.source) : t("book.rating.external");
   const externalIsNegative = enrichment?.negative === true;
   const extraSourceCount = enrichment?.extraSourceCount ?? 0;
@@ -425,8 +426,8 @@ const BookPage = ({ user, sync }) => {
           ) : (
             Genres && (
               <div className="book-page__genres">
-                {Genres.split(", ").map((g) => (
-                  <span className="tag" key={g}>
+                {Genres.split(", ").map((g, i) => (
+                  <span className="tag" key={`${g}-${i}`}>
                     {g}
                   </span>
                 ))}
@@ -435,7 +436,7 @@ const BookPage = ({ user, sync }) => {
           )}
 
           <div className="book-page__actions">
-            {[".fb2", ".txt", ".pdf", ".epub"].includes(Ext) && (
+            {[".fb2", ".txt", ".pdf", ".epub"].includes((Ext || "").toLowerCase()) && (
               <Link className="btn btn-primary" to={`/read/${BookID}`}>
                 {readProgress > 0
                   ? t("book.continue", { p: Math.round(readProgress * 100) })
