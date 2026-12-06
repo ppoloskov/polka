@@ -213,32 +213,64 @@ Everything has a sensible default. The most useful flags of `polka serve`:
 | `--auth` | `required` | `required` (accounts), `public` (open access), or `demo` (ephemeral guests) |
 | `--trusted-proxies` | — | comma-separated reverse-proxy CIDRs/IPs trusted for `X-Forwarded-*` and forward-auth (`POLKA_TRUSTED_PROXIES`) |
 
-### OIDC & Reverse-Proxy SSO (Dex, Authelia, Authentik, Keycloak)
+### OIDC & Reverse-Proxy SSO (Dex, Authelia, Authentik, Keycloak, Pocket ID)
 
-Polka supports standard **OpenID Connect (Authorization Code + PKCE)** via environment variables or flags:
+Polka supports standard **OpenID Connect (Authorization Code + PKCE)** via environment variables or CLI flags.
+
+Register a confidential (or public PKCE) client in your identity provider with redirect URI:
+
+```text
+https://polka.example.com/auth/oidc/callback
+```
+
+Then configure Polka:
 
 ```sh
+POLKA_AUTH=required
 POLKA_OIDC_ISSUER=https://auth.example.com
 POLKA_OIDC_CLIENT_ID=polka
-POLKA_OIDC_CLIENT_SECRET=your-secret
+POLKA_OIDC_CLIENT_SECRET=your-secret          # optional for public PKCE clients
 POLKA_OIDC_PUBLIC_URL=https://polka.example.com
-POLKA_OIDC_DISPLAY_NAME=Authelia
+POLKA_OIDC_DISPLAY_NAME=Authelia              # button label: "Sign in with Authelia"
 POLKA_OIDC_ADMIN_GROUPS=polka-admins
 # Optional: hide/disable browser password login (OPDS app passwords & kosync stay active)
 POLKA_OIDC_DISABLE_LOCAL_LOGIN=true
 ```
 
-Callback URL to register in Dex / Authelia / Authentik: `<POLKA_OIDC_PUBLIC_URL>/auth/oidc/callback`.
+All OIDC environment variables (each also has a matching `--oidc-*` CLI flag):
 
-For **reverse-proxy forward-auth** (e.g. Authelia `Remote-User` / `Remote-Groups`), you must also configure `POLKA_TRUSTED_PROXIES`:
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `POLKA_OIDC_ISSUER` | — | OIDC issuer URL (with `/.well-known/openid-configuration`) |
+| `POLKA_OIDC_CLIENT_ID` | — | OAuth2 / OIDC client ID (required when issuer is set) |
+| `POLKA_OIDC_CLIENT_SECRET` | — | Client secret (optional for public PKCE clients) |
+| `POLKA_OIDC_PUBLIC_URL` | auto | Public base URL for callbacks (recommended behind a reverse proxy) |
+| `POLKA_OIDC_DISPLAY_NAME` | `SSO` | Login button label |
+| `POLKA_OIDC_SCOPES` | `openid,profile,email,groups` | Comma-separated OIDC scopes |
+| `POLKA_OIDC_GROUPS_CLAIM` | `groups` | Token / `/userinfo` claim containing group names |
+| `POLKA_OIDC_ADMIN_GROUPS` | — | Comma-separated group names granted Polka `admin` role |
+| `POLKA_OIDC_DISABLE_LOCAL_LOGIN` | `false` | Disable local password login (also skips creating bootstrap `admin` when admin groups are set) |
+| `POLKA_OIDC_AUTO_LINK_LOGIN` | `false` | Automatically link external login to an existing local account with the same username |
+| `POLKA_OIDC_END_SESSION_URL` | auto | Override IdP logout redirect URL |
+| `POLKA_TRUSTED_PROXIES` | — | Comma-separated reverse-proxy IPs/CIDRs trusted for `X-Forwarded-*` headers |
+
+For **reverse-proxy forward-auth** (e.g. Authelia / Authentik / Traefik injecting `Remote-User` headers), `POLKA_TRUSTED_PROXIES` is mandatory:
 
 ```sh
+POLKA_AUTH=required
 POLKA_TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12
 POLKA_PROXY_AUTH=true
 POLKA_PROXY_AUTH_ADMIN_GROUPS=polka-admins
+# Optional header / behavior overrides:
+# POLKA_PROXY_AUTH_USER_HEADER=Remote-User
+# POLKA_PROXY_AUTH_NAME_HEADER=Remote-Name
+# POLKA_PROXY_AUTH_EMAIL_HEADER=Remote-Email
+# POLKA_PROXY_AUTH_GROUPS_HEADER=Remote-Groups
+# POLKA_PROXY_AUTH_AUTO_LINK_LOGIN=false
+# POLKA_PROXY_AUTH_LOGOUT_URL=https://auth.example.com/logout
 ```
 
-OIDC and forward-auth users can create revocable **OPDS App Passwords** in the top-bar *E-reader* dialog to authenticate OPDS clients (Moon+ Reader, KOReader, FBReader) over HTTP Basic Auth.
+**OPDS & KOReader with SSO:** Because OPDS clients use HTTP Basic Auth, OIDC and forward-auth users can create revocable **OPDS App Passwords** in the top-bar *E-reader* dialog and use their Polka login + app password in KOReader, Moon+ Reader, or FBReader.
 
 External rating/recommendation sources are configured in the web UI
 (*Manage → External ratings / Similar books*) and are **off by default**

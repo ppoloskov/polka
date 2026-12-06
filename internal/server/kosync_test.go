@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -205,5 +206,63 @@ func TestKosyncAuthRateLimit(t *testing.T) {
 	postJSON(t, f.reader, f.ts.URL+"/api/v1/me/kosync", map[string]string{"password": "device-pass-123"}).Body.Close()
 	if code, _ := kosyncDo(t, f.ts.URL, "GET", "/users/auth", "reader", md5hex("device-pass-123"), ""); code != 401 {
 		t.Errorf("blocked window must reject even the right key, got %d", code)
+	}
+}
+
+func TestKosyncZipAndFilenameMatching(t *testing.T) {
+	f := newFullServer(t, "required")
+	base := f.ts.URL
+	devKey := md5hex("kindle-pass-123")
+	postJSON(t, f.reader, base+"/api/v1/me/kosync", map[string]string{"password": "kindle-pass-123"}).Body.Close()
+
+	// Download the book as .fb2.zip (what KOReader downloads via OPDS).
+	resp, err := f.reader.Get(base + "/Images/zip/" + itoa64(f.bookID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(zipBytes) == 0 {
+		t.Fatalf("zip download -> %d (%d bytes)", resp.StatusCode, len(zipBytes))
+	}
+
+	// 1. Binary matching on the .fb2.zip archive itself (partial-MD5 of the zip bytes).
+	tee := &digestTee{}
+	_, _ = tee.Write(zipBytes)
+	zipDigest := tee.digest()
+
+	if code, _ := kosyncDo(t, base, "PUT", "/syncs/progress", "reader", devKey,
+		`{"document":"`+zipDigest+`","progress":"/body/DocFragment[1]/body/section[1]/p[1]","percentage":0.42,"device":"Kindle"}`); code != 200 {
+		t.Fatalf("PUT zip digest -> %d", code)
+	}
+	prog := getJSONWith(t, f.reader, base+"/api/v1/read/"+itoa64(f.bookID)+"/progress")
+	if prog["progress"].(float64) != 0.42 {
+		t.Errorf("zip partial-MD5 did not bridge to book progress: %v", prog)
+	}
+
+	// 2. Filename matching mode (KOReader hashes the filename from Content-Disposition with MD5).
+	cd := resp.Header.Get("Content-Disposition")
+	var zipFilename string
+	if _, idx, ok := strings.Cut(cd, "filename*=utf-8''"); ok {
+		zipFilename, _ = url.QueryUnescape(strings.SplitN(idx, ";", 2)[0])
+	} else if _, idx, ok := strings.Cut(cd, `filename="`); ok {
+		zipFilename = strings.SplitN(idx, `"`, 2)[0]
+	}
+	if zipFilename == "" {
+		t.Fatalf("could not parse filename from Content-Disposition %q", cd)
+	}
+	fnameDigest := md5hex(zipFilename)
+	if code, _ := kosyncDo(t, base, "PUT", "/syncs/progress", "reader", devKey,
+		`{"document":"`+fnameDigest+`","progress":"12","percentage":0.98,"device":"Kindle"}`); code != 200 {
+		t.Fatalf("PUT filename digest -> %d", code)
+	}
+	prog = getJSONWith(t, f.reader, base+"/api/v1/read/"+itoa64(f.bookID)+"/progress")
+	if prog["progress"].(float64) != 0.98 {
+		t.Errorf("filename MD5 did not bridge to book progress: %v", prog)
+	}
+	// >=97% from Kindle KOSync also auto-marks the book as finished.
+	form := getJSONWith(t, f.reader, base+"/main/getBooks/getBookForm?selectedItemID="+itoa64(f.bookID))
+	if form["finished"] != true {
+		t.Errorf("98%% kosync should auto-mark finished, got %v", form["finished"])
 	}
 }

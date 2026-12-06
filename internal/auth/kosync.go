@@ -133,11 +133,22 @@ func (s *Service) KosyncGet(ctx context.Context, userID int64, document string) 
 // chapter and position of an existing record are preserved, but its locator is
 // cleared: an unmappable device update must not appear to have an exact anchor.
 func (s *Service) SaveOverall(ctx context.Context, userID, bookID int64, overall float64) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO reading_progress (user_id, book_id, chapter, position, overall, locator, revision, updated_at)
-		VALUES (?, ?, 0, 0, ?, '', 1, strftime('%Y-%m-%d %H:%M:%f', 'now'))
-		ON CONFLICT (user_id, book_id) DO UPDATE
-		SET overall = excluded.overall, locator = '', revision = reading_progress.revision+1, updated_at = excluded.updated_at`,
-		userID, bookID, overall)
-	return err
+	return withTx(ctx, s.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO reading_progress (user_id, book_id, chapter, position, overall, locator, revision, updated_at)
+			VALUES (?, ?, 0, 0, ?, '', 1, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+			ON CONFLICT (user_id, book_id) DO UPDATE
+			SET overall = excluded.overall, locator = '', revision = reading_progress.revision+1, updated_at = excluded.updated_at`,
+			userID, bookID, overall); err != nil {
+			return err
+		}
+		if overall >= FinishedThreshold {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO finished_books (user_id, book_id, finished_at)
+				VALUES (?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))`, userID, bookID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

@@ -166,7 +166,7 @@ func (s *Server) handleKosyncUpdate(w http.ResponseWriter, r *http.Request) {
 	// Only parse bookText when the incoming progress is a valid FB2 xpointer.
 	_, _, isFB2Loc := library.CanonicalFB2Locator(progress)
 	if bookErr == nil && s.lib != nil && isFB2Loc {
-		if text, err := s.bookText(r, bookID); err == nil && text.Digest == req.Document {
+		if text, err := s.bookText(r, bookID); err == nil {
 			if locator, chapter, position, _, ok := text.ResolveFB2Locator(progress); ok {
 				_, err = s.users.SaveBridgedProgress(r.Context(), u.ID, bookID, auth.Progress{Chapter: chapter, Position: position, Overall: *req.Percentage, Locator: storeFB2Position(req.Document, locator)}, nil, ko)
 				if err != nil {
@@ -342,6 +342,38 @@ func (s *Server) recordDigest(tee *digestTee, bookID, want, copied int64) {
 	}
 	if err := s.st.SetBookDigest(context.Background(), tee.digest(), bookID); err != nil {
 		s.log.Warn("book digest", "book", bookID, "error", err)
+	}
+}
+
+// recordBytesDigest computes KOReader's partial-MD5 over an in-memory payload
+// (e.g. a served .fb2.zip archive) and maps it to bookID.
+func (s *Server) recordBytesDigest(bookID int64, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	tee := &digestTee{}
+	_, _ = tee.Write(data)
+	if err := s.st.SetBookDigest(context.Background(), tee.digest(), bookID); err != nil {
+		s.log.Warn("book bytes digest", "book", bookID, "error", err)
+	}
+}
+
+// recordFilenameDigest records MD5(filename) mappings so KOReader devices
+// configured with "Document matching method: Filename" sync to the catalog book.
+func (s *Server) recordFilenameDigest(bookID int64, names ...string) {
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		sum := md5.Sum([]byte(name))
+		if err := s.st.SetBookDigest(context.Background(), hex.EncodeToString(sum[:]), bookID); err != nil {
+			s.log.Warn("book filename digest", "book", bookID, "error", err)
+		}
 	}
 }
 

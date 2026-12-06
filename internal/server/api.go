@@ -551,14 +551,18 @@ func (s *Server) handleBookDownload(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("inline") == "1" && strings.EqualFold(f.Ext, "pdf") {
 		disposition = "inline"
 	}
+	fname := downloadFilename(f, f.Ext)
 	w.Header().Set("Content-Type", contentTypeFor(f.Ext))
-	w.Header().Set("Content-Disposition", formatDisposition(disposition, downloadFilename(f, f.Ext)))
+	w.Header().Set("Content-Disposition", formatDisposition(disposition, fname))
 	if size > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	}
 	tee := &digestTee{}
 	copied, _ := io.Copy(io.MultiWriter(w, tee), rc)
 	s.recordDigest(tee, f.ID, size, copied)
+	if copied == size && copied > 0 {
+		s.recordFilenameDigest(f.ID, fname, f.File+"."+f.Ext)
+	}
 }
 
 func (s *Server) handleBookZip(w http.ResponseWriter, r *http.Request) {
@@ -577,10 +581,12 @@ func (s *Server) handleBookZip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	innerName := downloadFilename(f, f.Ext)
+	zipName := downloadFilename(f, f.Ext+".zip")
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	tee := &digestTee{}
-	entry, err := zw.Create(downloadFilename(f, f.Ext))
+	entry, err := zw.Create(innerName)
 	var copied int64
 	if err == nil {
 		copied, err = io.Copy(io.MultiWriter(entry, tee), io.LimitReader(rc, 64<<20))
@@ -594,9 +600,11 @@ func (s *Server) handleBookZip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordDigest(tee, f.ID, size, copied)
+	s.recordBytesDigest(f.ID, buf.Bytes())
+	s.recordFilenameDigest(f.ID, zipName, innerName, f.File+"."+f.Ext+".zip", f.File+"."+f.Ext)
 
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", formatDisposition("attachment", downloadFilename(f, f.Ext+".zip")))
+	w.Header().Set("Content-Disposition", formatDisposition("attachment", zipName))
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	_, _ = w.Write(buf.Bytes())
 }
