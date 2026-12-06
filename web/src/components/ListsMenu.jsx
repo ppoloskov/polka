@@ -2,6 +2,7 @@ import { t } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { addToList, createList, fetchLists, removeFromList } from "../api/lists";
+import "./ListsMenu.css";
 
 // "Add to list" dropdown: toggle the book in any list,
 // or create a new list right from the menu.

@@ -13,6 +13,7 @@ import {
   fetchSearchTitles,
 } from "../api/fetchBooks";
 import { safeStorage } from "../utils/safeStorage";
+import "./SearchPage.css";
 
 const SCOPES = () => [
   { id: "bookTitles", label: t("scope.titles"), statKey: "bookTitles" },

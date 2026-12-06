@@ -13,6 +13,7 @@ import { fetchLists, toggleWishlist } from "../api/lists";
 import { fetchOfflineBooks, makeOffline, removeOffline } from "../api/sync";
 import { fetchReaderEmail, setReaderEmail, sendBook } from "../api/send";
 import ListsMenu from "../components/ListsMenu";
+import "./BookPage.css";
 
 const formatBytes = (bytes) => {
   if (!bytes) return null;

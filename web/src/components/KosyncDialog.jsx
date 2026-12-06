@@ -2,6 +2,7 @@ import { t } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import "./KosyncDialog.css";
 import { fetchKosync, setKosyncPassword } from "../api/kosync";
 import {
   createAppPassword,

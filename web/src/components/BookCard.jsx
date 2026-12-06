@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import api from "../api/api";
 import RatingStars from "./RatingStars";
+import "./BookCard.css";
 
 const renderAuthors = (book) => {
   if (Array.isArray(book.Authors) && book.Authors.length > 0) {

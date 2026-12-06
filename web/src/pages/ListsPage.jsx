@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import BookCard from "../components/BookCard";
 import { createList, deleteList, fetchListBooks, fetchLists, removeFromList, renameList } from "../api/lists";
+import "./ListsPage.css";
 
 const ListsPage = () => {
   const qc = useQueryClient();

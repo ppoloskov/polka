@@ -2,6 +2,7 @@ import { t, currentLang, setLang } from "../i18n";
 import KosyncDialog from "./KosyncDialog";
 import { useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import "./TopBar.css";
 
 const TopBar = ({ user, onLogout, desktop = false, sync = null }) => {
   const [kosyncOpen, setKosyncOpen] = useState(false);

@@ -2,6 +2,7 @@ import { t } from "../i18n";
 import { useState } from "react";
 import { buildUrl } from "../api/api";
 import { login } from "../api/auth";
+import "./LoginPage.css";
 
 const getAuthError = () => {
   const fromSearch = new URLSearchParams(window.location.search).get("authError");

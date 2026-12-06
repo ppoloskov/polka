@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import BookCard from "../components/BookCard";
 import { disconnectSync, fetchOfflineBooks, fetchSyncConfig, fetchSyncInfo, removeOffline, saveSyncConfig, syncNow } from "../api/sync";
+import "./SyncPage.css";
 
 const SyncPage = () => {
   const qc = useQueryClient();

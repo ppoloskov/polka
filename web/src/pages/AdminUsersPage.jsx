@@ -2,6 +2,7 @@ import { t } from "../i18n";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createUser, deleteUser, fetchUsers, updateUser } from "../api/auth";
+import "./AdminUsersPage.css";
 
 const emptyForm = { login: "", password: "", displayName: "", role: "user" };
 

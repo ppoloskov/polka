@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { fetchSettings, importInpx, importStatus, saveSettings, testSmtp, uploadBooks } from "../api/manage";
 import { deleteCollection, fetchCollections, importCollection, rematchCollection, syncCollectionSource } from "../api/collections";
+import "./AdminLibraryPage.css";
 
 const ENRICH_SOURCES = () => [
   { id: "livelib", label: "LiveLib", hint: t("admin.livelib.hint") },

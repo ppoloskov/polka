@@ -1,6 +1,7 @@
 import { captureFB2Position, restoreFB2Position, matchingFB2Progress } from "./fb2Position";
 import { t } from "../i18n";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import "./ReaderPage.css";
 import { Link, useParams } from "react-router-dom";
 import {
   fetchChapter,

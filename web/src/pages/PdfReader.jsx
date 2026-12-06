@@ -5,6 +5,7 @@ import * as pdfjsLib from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { buildUrl } from "../api/api";
 import { fetchProgress, localProgress, saveProgress } from "../api/reader";
+import "./PdfReader.css";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 

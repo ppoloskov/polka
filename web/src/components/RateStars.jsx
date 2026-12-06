@@ -1,5 +1,6 @@
 import { t } from "../i18n";
 import { useState } from "react";
+import "./RateStars.css";
 
 // Interactive stars: a click sets the rating, clicking the current one clears it.
 const RateStars = ({ value = 0, onRate, disabled = false }) => {

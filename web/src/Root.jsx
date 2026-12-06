@@ -18,6 +18,7 @@ import SyncPage from "./pages/SyncPage";
 import { setUnauthorizedHandler } from "./api/api";
 import { fetchConfig } from "./api/fetchBooks";
 import { fetchMe, logout } from "./api/auth";
+import "./Root.css";
 
 const DEFAULT_AUTH_PROVIDERS = {
   localLogin: true,

@@ -1,3 +1,4 @@
+import "./RatingStars.css";
 
 const FULL = "★";
 const EMPTY = "☆";

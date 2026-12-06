@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import Shelf from "../components/Shelf";
 import { fetchHomeShelves } from "../api/fetchBooks";
+import "./HomePage.css";
 
 const SHELF_TITLES = () => ({
   reading: { title: t("shelf.reading"), subtitle: t("shelf.reading.sub") },

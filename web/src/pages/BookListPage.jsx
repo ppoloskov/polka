@@ -6,6 +6,7 @@ import BookCard from "../components/BookCard";
 import { fetchAuthorBooks, fetchSeriesBooks, fetchShelfBooks } from "../api/fetchBooks";
 import { exportUrl } from "../api/manage";
 import { safeStorage } from "../utils/safeStorage";
+import "./BookListPage.css";
 
 const FETCHERS = {
   author: fetchAuthorBooks,
