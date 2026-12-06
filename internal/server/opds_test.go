@@ -122,12 +122,16 @@ func TestOpdsCatalog(t *testing.T) {
 		"Война и мир",
 		"Толстой Лев",
 		"application/fb2+zip",
-		"/Images/covers/",
+		"/opds/download/zip/",
+		"/opds/covers/",
 		"http://opds-spec.org/acquisition",
 	} {
 		if !strings.Contains(news, want) {
 			t.Errorf("new feed missing %q in:\n%s", want, news[:min(len(news), 800)])
 		}
+	}
+	if strings.Contains(news, "application/x-fictionbook+xml") {
+		t.Error("OPDS FB2 entry should only offer .fb2.zip, not raw .fb2")
 	}
 
 	// Жанры и книги жанра
@@ -341,17 +345,23 @@ func TestOpdsBookInfoCoverAnnotationAndCustomShelves(t *testing.T) {
 		"Классика мировой литературы.",
 		`rel="http://opds-spec.org/image"`,
 		`rel="http://opds-spec.org/image/thumbnail"`,
-		"/Images/covers/" + itoa64(bookID),
+		"/opds/covers/" + itoa64(bookID),
+		"/opds/download/zip/" + itoa64(bookID),
 	} {
 		if !strings.Contains(news, want) {
 			t.Errorf("/opds/new missing %q in:\n%s", want, news)
 		}
 	}
 
-	// Cover fetch via Basic Auth returns valid raster image with Content-Length.
-	code, _, hdr := getAs("admin", "secret123", "/Images/covers/"+itoa64(bookID))
+	// Cover fetch via /opds/covers/{id} with Basic Auth returns valid raster image with Content-Length.
+	code, _, hdr := getAs("admin", "secret123", "/opds/covers/"+itoa64(bookID))
 	if code != 200 || hdr.Get("Content-Type") != "image/png" || hdr.Get("Content-Length") == "" {
-		t.Errorf("cover fetch -> %d ct=%q cl=%q", code, hdr.Get("Content-Type"), hdr.Get("Content-Length"))
+		t.Errorf("opds cover fetch -> %d ct=%q cl=%q", code, hdr.Get("Content-Type"), hdr.Get("Content-Length"))
+	}
+	// Download via /opds/download/zip/{id} with Basic Auth returns valid zip.
+	code, _, hdr = getAs("admin", "secret123", "/opds/download/zip/"+itoa64(bookID))
+	if code != 200 || hdr.Get("Content-Type") != "application/zip" {
+		t.Errorf("opds zip download -> %d ct=%q", code, hdr.Get("Content-Type"))
 	}
 
 	// 2. Root feed advertises both custom user shelves (/opds/lists) and collections (/opds/collections).
@@ -380,7 +390,7 @@ func TestOpdsBookInfoCoverAnnotationAndCustomShelves(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("GET /opds/lists/%d -> %d", listID, code)
 	}
-	for _, want := range []string{"Война и мир", "Роман-эпопея о судьбах России", "/Images/covers/" + itoa64(bookID)} {
+	for _, want := range []string{"Война и мир", "Роман-эпопея о судьбах России", "/opds/covers/" + itoa64(bookID)} {
 		if !strings.Contains(shelfBooks, want) {
 			t.Errorf("/opds/lists/%d missing %q", listID, want)
 		}

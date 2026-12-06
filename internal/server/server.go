@@ -185,6 +185,9 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, lib *library.Lib
 		mux.HandleFunc("GET /opds/lists/{id}", s.opdsAuth(s.handleOpdsListBooks))
 		mux.HandleFunc("GET /opds/collections", s.opdsAuth(s.handleOpdsCollections))
 		mux.HandleFunc("GET /opds/collections/{slug}", s.opdsAuth(s.handleOpdsCollectionBooks))
+		mux.HandleFunc("GET /opds/covers/{id}", s.opdsAuth(s.handleCover))
+		mux.HandleFunc("GET /opds/download/zip/{id}", s.opdsAuth(s.handleBookZip))
+		mux.HandleFunc("GET /opds/download/file/{id}", s.opdsAuth(s.handleBookDownload))
 
 		// Online reading
 		mux.HandleFunc("GET /api/v1/read/{id}", s.protected(s.handleReadMeta))

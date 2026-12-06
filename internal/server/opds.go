@@ -253,22 +253,21 @@ func opdsBookEntry(b store.Book, meta *library.FB2Meta, genreCodes []string, lan
 	switch strings.ToLower(b.Ext) {
 	case "fb2":
 		entry.Links = append(entry.Links,
-			opdsLink{Rel: relAcquisition, Href: "/Images/zip/" + id, Type: "application/fb2+zip"},
-			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/x-fictionbook+xml", Length: b.Size},
+			opdsLink{Rel: relAcquisition, Href: "/opds/download/zip/" + id, Type: "application/fb2+zip"},
 		)
 	case "epub":
 		entry.Links = append(entry.Links,
-			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/epub+zip", Length: b.Size})
+			opdsLink{Rel: relAcquisition, Href: "/opds/download/file/" + id, Type: "application/epub+zip", Length: b.Size})
 	case "pdf":
 		entry.Links = append(entry.Links,
-			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/pdf", Length: b.Size})
+			opdsLink{Rel: relAcquisition, Href: "/opds/download/file/" + id, Type: "application/pdf", Length: b.Size})
 	default:
 		entry.Links = append(entry.Links,
-			opdsLink{Rel: relAcquisition, Href: "/Images/fb2/" + id, Type: "application/octet-stream", Length: b.Size})
+			opdsLink{Rel: relAcquisition, Href: "/opds/download/file/" + id, Type: "application/octet-stream", Length: b.Size})
 	}
 	entry.Links = append(entry.Links,
-		opdsLink{Rel: relImage, Href: "/Images/covers/" + id, Type: "image/jpeg"},
-		opdsLink{Rel: relThumbnail, Href: "/Images/covers/" + id, Type: "image/jpeg"},
+		opdsLink{Rel: relImage, Href: "/opds/covers/" + id, Type: "image/jpeg"},
+		opdsLink{Rel: relThumbnail, Href: "/opds/covers/" + id, Type: "image/jpeg"},
 	)
 	return entry
 }
