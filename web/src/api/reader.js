@@ -16,7 +16,7 @@ export const saveProgress = (bookId, chapter, position, progress, locator = "") 
     position,
     progress,
     locator,
-  }).catch(() => {});
+  });
 
 // Fallback when the server does not store the position (public mode, no login).
 export const localProgress = {
@@ -57,3 +57,15 @@ export const clearProgress = (bookId) =>
 
 export const setBookFinished = (bookId, finished) =>
   postJson(`api/v1/books/${bookId}/finished`, { finished });
+
+export const fetchReadSearch = (bookId, q, { signal } = {}) =>
+  getJson(`api/v1/read/${bookId}/search?q=${encodeURIComponent(q)}`, { signal });
+
+export const fetchBookmarks = (bookId, { signal } = {}) =>
+  getJson(`api/v1/read/${bookId}/bookmarks`, { signal }).then((res) => res?.bookmarks ?? []);
+
+export const addBookmark = (bookId, bookmark) =>
+  postJson(`api/v1/read/${bookId}/bookmarks`, bookmark).then((res) => res?.bookmark);
+
+export const deleteBookmark = (bookId, id) =>
+  apiFetch(`api/v1/read/${bookId}/bookmarks?id=${id}`, { method: "DELETE" }).then((r) => r.json());

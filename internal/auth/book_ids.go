@@ -10,7 +10,8 @@ func (s *Service) MaxBookID(ctx context.Context) (int64, error) {
 			coalesce((SELECT max(book_id) FROM reading_progress), 0),
 			coalesce((SELECT max(book_id) FROM book_ratings), 0),
 			coalesce((SELECT max(book_id) FROM list_books), 0),
-			coalesce((SELECT max(book_id) FROM finished_books), 0)
+			coalesce((SELECT max(book_id) FROM finished_books), 0),
+			coalesce((SELECT max(book_id) FROM bookmarks), 0)
 		)`).Scan(&maxID)
 	return maxID, err
 }
